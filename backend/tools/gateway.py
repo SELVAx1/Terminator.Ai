@@ -1,0 +1,956 @@
+"""Controlled Tool Gateway enforcing ownership, consent, sanitization, and audit logging."""
+
+import logging
+from typing import Any
+from uuid import UUID
+
+from agents.shared.orchestration.state_machine import assert_valid_transition
+from backend.database.repositories import TerminatorRepository
+from backend.integrations.base_connector import CapabilitySupport
+from backend.integrations.social_media.base import DiscoveredItem, SocialConnector
+from backend.integrations.social_media.browser.connector import (
+    BrowserChallengeError,
+    BrowserSessionConnector,
+)
+from backend.integrations.social_media.browser.session_manager import SessionBlockedError
+from backend.integrations.social_media.registry import SocialConnectorRegistry
+from backend.integrations.social_media.simulator import SimulatedSocialConnector
+from backend.schemas.domain import (
+    CampaignRead,
+    ConsentRead,
+    ContentType,
+    DeletionRequestRead,
+    ExecutionMode,
+    FootprintRead,
+    LifecycleStatus,
+    LoginOutcome,
+    MatchClassification,
+    OperationType,
+    PlatformSlug,
+    RemovalStrategy,
+    VerificationOutcome,
+    VerificationResultRead,
+)
+from backend.security.consent_guard import (
+    ConsentViolationError,
+    validate_account_deletion_authorization,
+    validate_content_removal_authorization,
+)
+from backend.security.encryption import sha256_text
+from backend.security.rate_limiter import PlatformRateLimiter
+from backend.security.sanitization import (
+    create_redacted_preview,
+    redact_secrets,
+    wrap_untrusted_text,
+)
+from backend.security.vault import RunModeDecision, is_platform_connected, resolve_run_mode
+from backend.services.classification_service import (
+    assess_sensitivity_risk,
+    classify_personal_information,
+    detect_duplicate_footprints,
+    match_user_identity,
+)
+from backend.services.rag_service import RAGPolicyService
+
+logger = logging.getLogger(__name__)
+
+
+class ToolAuthorizationError(PermissionError):
+    """Raised when ownership or deterministic permission checks fail."""
+
+
+class ToolGateway:
+    """Single controlled gateway shared by both Google ADK and Azure AI Foundry agents."""
+
+    def __init__(
+        self,
+        *,
+        repo: TerminatorRepository,
+        connectors: SocialConnectorRegistry,
+        rate_limiter: PlatformRateLimiter | None = None,
+        rag_service: RAGPolicyService | None = None,
+    ) -> None:
+        self._repo = repo
+        self._connectors = connectors
+        self._rate_limiter = rate_limiter or PlatformRateLimiter()
+        self._rag = rag_service or RAGPolicyService()
+        self._sim_connectors: dict[tuple[UUID, PlatformSlug], SimulatedSocialConnector] = {}
+
+    def resolve_campaign_platform_mode(
+        self,
+        *,
+        user_id: UUID,
+        campaign: CampaignRead,
+        platform_slug: PlatformSlug,
+    ) -> RunModeDecision:
+        """Call the single authoritative run-mode resolver for (user_id, campaign, platform)."""
+        raw_conn = self._connectors.get(platform_slug)
+        creds = getattr(raw_conn, "_creds", None)
+        encryptor = getattr(creds, "_encryptor", None) if creds is not None else None
+        stats = campaign.summary_stats if isinstance(campaign.summary_stats, dict) else {}
+        live_platforms = (
+            stats["live_platforms"]
+            if "live_platforms" in stats
+            else (list(PlatformSlug) if not campaign.is_simulation else [])
+        )
+        return resolve_run_mode(
+            user_id,
+            platform_slug,
+            repo=self._repo,
+            global_simulation=campaign.is_simulation,
+            live_platforms=live_platforms,
+            encryptor=encryptor,
+        )
+
+    def _build_demo_simulator(
+        self,
+        *,
+        user_id: UUID,
+        campaign: CampaignRead,
+        platform_slug: PlatformSlug,
+        decision: RunModeDecision,
+        connector: BrowserSessionConnector,
+        usernames: list[str] | None = None,
+        profile_urls: list[str] | None = None,
+    ) -> SimulatedSocialConnector:
+        if decision.is_live:
+            raise RuntimeError(
+                "Demo fixtures are unreachable when resolved run mode is live."
+            )
+        if decision.global_simulation_off and decision.platform_opted_in:
+            raise BrowserChallengeError(
+                LoginOutcome.FAILED,
+                f"Live run refused to fall back to demo data ({decision.reason}).",
+                None,
+            )
+
+        cache_key = (campaign.id, platform_slug)
+        if cache_key in self._sim_connectors:
+            return self._sim_connectors[cache_key]
+
+        profiles = self._repo.list_identity_profiles(user_id)
+        handle = (
+            (usernames[0] if usernames else None)
+            or next((u for p in profiles for u in p.known_usernames), None)
+            or "demo_user"
+        ).lstrip("@")
+        base_url = (
+            (profile_urls[0] if profile_urls else None)
+            or {
+                PlatformSlug.TWITTER: f"https://x.com/{handle}",
+                PlatformSlug.INSTAGRAM: f"https://instagram.com/{handle}",
+                PlatformSlug.FACEBOOK: f"https://facebook.com/{handle}",
+                PlatformSlug.REDDIT: f"https://reddit.com/user/{handle}",
+            }[platform_slug]
+        ).rstrip("/")
+        email_hint = f"{handle}@example.com"
+        sim_items = [
+            DiscoveredItem(
+                external_item_id=f"sim-{platform_slug.value}-profile",
+                content_type=ContentType.PROFILE,
+                source_url=base_url,
+                text_content=f"Simulated {platform_slug.value} profile for @{handle} ({email_hint})",
+                author_id=f"sim_uid_{handle}",
+                author_handle=handle,
+                metadata={"simulated": True},
+            ),
+            DiscoveredItem(
+                external_item_id=f"sim-{platform_slug.value}-post-1",
+                content_type=ContentType.POST,
+                source_url=f"{base_url}/status/1001",
+                text_content=(
+                    f"Public post by @{handle} sharing personal contact {email_hint}"
+                ),
+                author_id=f"sim_uid_{handle}",
+                author_handle=handle,
+                metadata={"simulated": True},
+            ),
+        ]
+        sim_connector = SimulatedSocialConnector(
+            platform_slug=platform_slug,
+            priority_order=connector.priority_order,
+            simulated_items=sim_items,
+            support_delete=True,
+        )
+        self._sim_connectors[cache_key] = sim_connector
+        return sim_connector
+
+    def _resolve_connector(
+        self,
+        *,
+        user_id: UUID,
+        campaign: CampaignRead,
+        platform_slug: PlatformSlug,
+        decision: RunModeDecision | None = None,
+        usernames: list[str] | None = None,
+        profile_urls: list[str] | None = None,
+    ) -> SocialConnector:
+        connector = self._require_connector(platform_slug)
+        resolved = decision or self.resolve_campaign_platform_mode(
+            user_id=user_id, campaign=campaign, platform_slug=platform_slug
+        )
+        if not isinstance(connector, BrowserSessionConnector):
+            return connector
+        if resolved.is_live:
+            return connector
+        return self._build_demo_simulator(
+            user_id=user_id,
+            campaign=campaign,
+            platform_slug=platform_slug,
+            decision=resolved,
+            connector=connector,
+            usernames=usernames,
+            profile_urls=profile_urls,
+        )
+
+    def _require_campaign(self, user_id: UUID, campaign_id: UUID) -> CampaignRead:
+        campaign = self._repo.get_campaign(user_id, campaign_id)
+        if campaign is None:
+            self._audit(
+                user_id=user_id,
+                action="campaign.access",
+                resource_type="erasure_campaign",
+                resource_id=campaign_id,
+                decision="denied",
+                reason="Campaign not found or owned by another user.",
+            )
+            raise ToolAuthorizationError("Campaign not found or unauthorized.")
+        return campaign
+
+    def _require_connector(self, platform_slug: PlatformSlug) -> SocialConnector:
+        connector = self._connectors.get(platform_slug)
+        if connector is None:
+            raise ValueError(f"No connector registered for platform {platform_slug.value}.")
+        return connector
+
+    def _audit(
+        self,
+        *,
+        user_id: UUID,
+        action: str,
+        resource_type: str,
+        decision: str,
+        reason: str = "",
+        resource_id: UUID | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        self._repo.record_audit_log(
+            user_id=user_id,
+            actor_type="agent",
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            decision=decision,
+            reason=redact_secrets(reason),
+            metadata=metadata,
+        )
+
+    # ------------------------------------------------------------------
+    # Discovery Tools
+    # ------------------------------------------------------------------
+
+    async def discover_platform_footprints(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        platform_slug: PlatformSlug,
+        usernames: list[str] | None = None,
+        profile_urls: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Discover profiles and own posts via resolved live or simulated connector."""
+        campaign = self._require_campaign(user_id, campaign_id)
+        platform = self._repo.get_platform_by_slug(platform_slug)
+        if platform is None:
+            raise ValueError(f"Unknown platform {platform_slug.value}")
+
+        decision = self.resolve_campaign_platform_mode(
+            user_id=user_id, campaign=campaign, platform_slug=platform_slug
+        )
+        logger.info(
+            "run_mode stage=discovery campaign_id=%s platform=%s mode=%s reason=%s",
+            campaign_id,
+            platform_slug.value,
+            decision.mode,
+            decision.reason,
+        )
+        connector = self._resolve_connector(
+            user_id=user_id,
+            campaign=campaign,
+            platform_slug=platform_slug,
+            decision=decision,
+            usernames=usernames,
+            profile_urls=profile_urls,
+        )
+        if decision.is_live and isinstance(connector, SimulatedSocialConnector):
+            raise RuntimeError(
+                "Live discovery cannot use a simulated connector or demo fixtures."
+            )
+        if isinstance(connector, BrowserSessionConnector):
+            try:
+                connector._sessions.assert_not_blocked(user_id, platform_slug)
+            except SessionBlockedError as exc:
+                self._audit(
+                    user_id=user_id,
+                    action="discovery.blocked_cooldown",
+                    resource_type="erasure_campaign",
+                    resource_id=campaign_id,
+                    decision="halted",
+                    reason=str(exc),
+                )
+                raise BrowserChallengeError(
+                    LoginOutcome.BLOCKED_BY_PLATFORM, str(exc), None
+                ) from exc
+            connector._sessions.wipe_expired_sessions(user_id, platform_slug)
+        self._rate_limiter.check_and_consume(str(user_id), platform_slug.value)
+
+        raw_connector = self._connectors.get(platform_slug)
+        creds = getattr(raw_connector, "_creds", None)
+        encryptor = getattr(creds, "_encryptor", None) if creds is not None else None
+        connected = is_platform_connected(
+            self._repo,
+            user_id,
+            platform_slug,
+            encryptor=encryptor,
+        )
+        vault_row = self._repo.get_vault_status(user_id, platform_slug) if connected else None
+        vault_id = vault_row.id if vault_row is not None else None
+
+        discovered_items: list[tuple[DiscoveredItem, UUID | None]] = []
+        if decision.is_live or connected or (
+            not decision.is_live and isinstance(connector, SimulatedSocialConnector) and campaign.is_simulation
+        ):
+            try:
+                items = await connector.discover_content(user_id=user_id, max_items=50)
+                for item in items:
+                    discovered_items.append((item, vault_id))
+            except BrowserChallengeError:
+                self._audit(
+                    user_id=user_id,
+                    action="discovery.aborted_challenge",
+                    resource_type="erasure_campaign",
+                    resource_id=campaign_id,
+                    decision="aborted",
+                    reason=f"Challenge/block during {platform_slug.value} discovery.",
+                )
+                raise
+
+        for uname in usernames or []:
+            profiles = await connector.search_profile(username=uname, user_id=user_id)
+            for item in profiles:
+                discovered_items.append((item, None))
+        for url in profile_urls or []:
+            profiles = await connector.search_profile(profile_url=url, user_id=user_id)
+            for item in profiles:
+                discovered_items.append((item, None))
+
+        sanitized_outputs: list[dict[str, Any]] = []
+        for item, item_vault_id in discovered_items:
+            preview = create_redacted_preview(item.text_content)
+            content_hash = sha256_text(item.text_content or item.source_url)
+            fp = self._repo.create_or_update_footprint(
+                user_id=user_id,
+                campaign_id=campaign_id,
+                platform_id=platform.id,
+                vault_id=item_vault_id,
+                external_item_id=item.external_item_id,
+                content_type=item.content_type,
+                source_url=item.source_url,
+                content_hash=content_hash,
+                redacted_preview=preview,
+                pii_categories=[],
+                match_classification=MatchClassification.REQUIRES_USER_REVIEW,
+                confidence_score=0.0,
+                removal_strategy=RemovalStrategy.UNSUPPORTED,
+                status=LifecycleStatus.DISCOVERED,
+            )
+            self._repo.add_footprint_evidence(
+                user_id=user_id,
+                footprint_id=fp.id,
+                evidence_type="browser_metadata",
+                evidence_payload={
+                    "author_id": item.author_id,
+                    "author_handle": item.author_handle,
+                    "metadata": item.metadata,
+                    "raw_text": redact_secrets(item.text_content),
+                },
+                sha256_digest=content_hash,
+            )
+            sanitized_outputs.append(
+                {
+                    "footprint_id": str(fp.id),
+                    "external_item_id": fp.external_item_id,
+                    "source_url": fp.source_url,
+                    "content_type": fp.content_type.value,
+                    "untrusted_text": wrap_untrusted_text(
+                        item.text_content, source=f"{platform_slug.value}:{fp.id}"
+                    ),
+                    "author_id": item.author_id,
+                    "author_handle": item.author_handle,
+                    "metadata": item.metadata,
+                    "vault_id": str(item_vault_id) if item_vault_id else None,
+                }
+            )
+
+        self._audit(
+            user_id=user_id,
+            action="discovery.platform_sweep",
+            resource_type="erasure_campaign",
+            resource_id=campaign_id,
+            decision="executed",
+            metadata={"platform": platform_slug.value, "count": len(sanitized_outputs)},
+        )
+        return sanitized_outputs
+
+    # ------------------------------------------------------------------
+    # Classification Tools
+    # ------------------------------------------------------------------
+
+    def classify_and_match_footprint(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        footprint_id: UUID,
+        item: DiscoveredItem,
+    ) -> FootprintRead:
+        """Classify PII and compute conservative identity match score."""
+        campaign = self._require_campaign(user_id, campaign_id)
+        fp = self._repo.get_footprint(user_id, footprint_id)
+        if fp is None or fp.campaign_id != campaign_id:
+            raise ToolAuthorizationError("Footprint not found in campaign.")
+
+        plat_map = {p.id: p.slug for p in self._repo.list_platforms()}
+        plat_slug = plat_map.get(fp.platform_id)
+        decision = (
+            self.resolve_campaign_platform_mode(
+                user_id=user_id, campaign=campaign, platform_slug=plat_slug
+            )
+            if plat_slug is not None
+            else None
+        )
+        if decision is not None:
+            logger.info(
+                "run_mode stage=classification campaign_id=%s platform=%s mode=%s reason=%s",
+                campaign_id,
+                plat_slug.value,
+                decision.mode,
+                decision.reason,
+            )
+
+        profiles = self._repo.list_identity_profiles(user_id)
+        vault_accounts = self._repo.list_vault_statuses(user_id)
+        pii_enums = classify_personal_information(item)
+        pii = [c.value for c in pii_enums]
+        risk_level = assess_sensitivity_risk(pii_enums)
+        match_cls, score, signals = match_user_identity(
+            item=item,
+            identity_profiles=profiles,
+            vault_accounts=vault_accounts,
+            platform_id=fp.platform_id,
+        )
+        updated = self._repo.update_footprint_fields(
+            user_id,
+            footprint_id,
+            {
+                "pii_categories": pii,
+                "match_classification": match_cls,
+                "confidence_score": score,
+                "status": LifecycleStatus.CLASSIFIED,
+            },
+        )
+        assert updated is not None
+        self._repo.add_footprint_evidence(
+            user_id=user_id,
+            footprint_id=footprint_id,
+            evidence_type="identity_signal",
+            evidence_payload={
+                "signals": signals,
+                "confidence_score": score,
+                "risk_level": risk_level,
+            },
+            sha256_digest=sha256_text(",".join(signals) or "none"),
+        )
+        return updated
+
+    def detect_duplicates(self, *, user_id: UUID, campaign_id: UUID) -> dict[UUID, UUID]:
+        """Flag duplicate footprints in a campaign."""
+        self._require_campaign(user_id, campaign_id)
+        fps = self._repo.list_footprints(user_id, campaign_id=campaign_id)
+        dups = detect_duplicate_footprints(fps)
+        for dup_id, primary_id in dups.items():
+            self._repo.update_footprint_fields(user_id, dup_id, {"duplicate_of_id": primary_id})
+        return dups
+
+    # ------------------------------------------------------------------
+    # Planning Tools
+    # ------------------------------------------------------------------
+
+    def check_platform_capabilities(self, platform_slug: PlatformSlug) -> dict[str, Any]:
+        connector = self._require_connector(platform_slug)
+        return connector.get_capabilities().model_dump(mode="json")
+
+    def retrieve_platform_policy(
+        self, *, platform_slug: PlatformSlug, query: str, top_k: int = 3
+    ) -> list[dict[str, Any]]:
+        """Retrieve supporting policy evidence with provenance metadata (never authorization)."""
+        results = self._rag.retrieve_platform_policy(
+            platform=platform_slug, query=query, top_k=top_k
+        )
+        return [
+            {
+                "platform": r.platform,
+                "document_type": r.document_type,
+                "title": r.title,
+                "untrusted_excerpt": wrap_untrusted_text(
+                    r.excerpt, source=f"rag:{r.platform}:{r.document_version}"
+                ),
+                "source_url": r.source_url,
+                "is_official": r.is_official,
+                "effective_date": r.effective_date,
+                "last_verified_at": r.last_verified_at,
+                "document_version": r.document_version,
+                "is_stale": r.is_stale,
+                "similarity_score": r.similarity_score,
+            }
+            for r in results
+        ]
+
+    def create_removal_plan_for_footprint(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        footprint_id: UUID,
+        platform_slug: PlatformSlug,
+        request_account_deletion: bool = False,
+    ) -> FootprintRead:
+        """Deterministically plan 3-step browser-session deletion or guided action."""
+        campaign = self._require_campaign(user_id, campaign_id)
+        fp = self._repo.get_footprint(user_id, footprint_id)
+        if fp is None or fp.campaign_id != campaign_id:
+            raise ToolAuthorizationError("Footprint not found in campaign.")
+
+        if fp.match_classification == MatchClassification.FALSE_POSITIVE:
+            updated = self._repo.update_footprint_fields(
+                user_id,
+                footprint_id,
+                {
+                    "removal_strategy": RemovalStrategy.EXEMPTED,
+                    "planned_actions": [{"action": "skip", "reason": "Classified as false_positive"}],
+                    "status": LifecycleStatus.EXEMPTED,
+                },
+            )
+            assert updated is not None
+            return updated
+
+        caps = self._require_connector(platform_slug).get_capabilities()
+        decision = self.resolve_campaign_platform_mode(
+            user_id=user_id, campaign=campaign, platform_slug=platform_slug
+        )
+        logger.info(
+            "run_mode stage=planning campaign_id=%s platform=%s mode=%s reason=%s",
+            campaign_id,
+            platform_slug.value,
+            decision.mode,
+            decision.reason,
+        )
+        if not decision.is_live and not request_account_deletion:
+            strategy = RemovalStrategy.SIMULATED
+            actions = [
+                {
+                    "action": "simulated_delete",
+                    "operation": "delete_post",
+                    "mode_reason": decision.reason,
+                }
+            ]
+            status = LifecycleStatus.PLANNED
+        elif request_account_deletion:
+            strategy = RemovalStrategy.GUIDED_USER_ACTION
+            actions = [
+                {
+                    "action": "account_deletion",
+                    "mode": strategy.value,
+                    "instructions": [
+                        "Open official account deactivation settings on the platform.",
+                        "Complete password/MFA confirmation directly on the platform.",
+                    ],
+                }
+            ]
+            status = LifecycleStatus.NEEDS_USER_ACTION
+        elif decision.is_live and (
+            caps.operations.get("own_post_deletion") == CapabilitySupport.SUPPORTED_API
+            or not isinstance(self._require_connector(platform_slug), BrowserSessionConnector)
+        ):
+            strategy = RemovalStrategy.BROWSER_SESSION
+            actions = [
+                {
+                    "action": "browser_3step_delete",
+                    "steps": ["open_permalink", "open_menu_delete", "confirm_dialog"],
+                    "requires_consent": True,
+                }
+            ]
+            status = LifecycleStatus.PLANNED
+        else:
+            strategy = RemovalStrategy.GUIDED_USER_ACTION
+            actions = [
+                {
+                    "action": "guided_removal",
+                    "platform": platform_slug.value,
+                    "reason": "Requires active vault login for browser-session deletion.",
+                    "source_url": fp.source_url,
+                }
+            ]
+            status = LifecycleStatus.NEEDS_USER_ACTION
+
+        citations = [
+            {
+                "title": c["title"],
+                "source_url": c["source_url"],
+                "document_version": c["document_version"],
+                "last_verified_at": c["last_verified_at"],
+                "is_official": c["is_official"],
+                "is_stale": c["is_stale"],
+            }
+            for c in self.retrieve_platform_policy(
+                platform_slug=platform_slug,
+                query="account deletion" if request_account_deletion else "content removal delete post",
+                top_k=2,
+            )
+        ]
+        if actions:
+            actions[0]["policy_citations"] = citations
+
+        updated = self._repo.update_footprint_fields(
+            user_id,
+            footprint_id,
+            {
+                "removal_strategy": strategy,
+                "planned_actions": actions,
+                "status": status,
+            },
+        )
+        assert updated is not None
+        return updated
+
+    # ------------------------------------------------------------------
+    # Execution Tools (Consent + Ownership + Idempotency + Budgets)
+    # ------------------------------------------------------------------
+
+    async def execute_supported_content_removal(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        footprint_id: UUID,
+        consent_id: UUID,
+        platform_slug: PlatformSlug,
+    ) -> DeletionRequestRead:
+        """Execute an authorized 3-step UI deletion with strict deterministic guards."""
+        campaign = self._require_campaign(user_id, campaign_id)
+        fp = self._repo.get_footprint(user_id, footprint_id)
+        if fp is None or fp.campaign_id != campaign_id:
+            raise ToolAuthorizationError("Footprint not found.")
+
+        consent: ConsentRead | None = self._repo.get_consent(user_id, consent_id)
+        if consent is None:
+            self._audit(
+                user_id=user_id,
+                action="execution.delete_content",
+                resource_type="footprint",
+                resource_id=footprint_id,
+                decision="denied",
+                reason="Consent record missing.",
+            )
+            raise ConsentViolationError("Valid consent record is required.")
+
+        try:
+            validate_content_removal_authorization(
+                user_id=user_id,
+                campaign_id=campaign_id,
+                footprint=fp,
+                consent=consent,
+            )
+        except ConsentViolationError as exc:
+            self._audit(
+                user_id=user_id,
+                action="execution.delete_content",
+                resource_type="footprint",
+                resource_id=footprint_id,
+                decision="denied",
+                reason=str(exc),
+            )
+            raise
+
+        decision = self.resolve_campaign_platform_mode(
+            user_id=user_id, campaign=campaign, platform_slug=platform_slug
+        )
+        logger.info(
+            "run_mode stage=execution campaign_id=%s platform=%s mode=%s reason=%s",
+            campaign_id,
+            platform_slug.value,
+            decision.mode,
+            decision.reason,
+        )
+
+        if decision.global_simulation_off and decision.platform_opted_in and not decision.vault_connected:
+            raise ToolAuthorizationError(
+                f"Cannot execute live browser-session deletion without an active vault login ({decision.reason})."
+            )
+
+        idem_key = sha256_text(f"{campaign_id}:{footprint_id}:delete_post")
+        existing = self._repo.get_deletion_request_by_idempotency(user_id, idem_key)
+        if existing is not None:
+            return existing
+
+        exec_mode = (
+            ExecutionMode.BROWSER_SESSION if decision.is_live else ExecutionMode.SIMULATED
+        )
+        req = self._repo.create_deletion_request(
+            user_id=user_id,
+            campaign_id=campaign_id,
+            footprint_id=footprint_id,
+            consent_id=consent_id,
+            vault_id=fp.vault_id,
+            execution_mode=exec_mode,
+            operation_type=OperationType.DELETE_POST,
+            idempotency_key=idem_key,
+            status=LifecycleStatus.AUTHORIZED,
+        )
+        self._repo.add_request_event(
+            user_id=user_id,
+            deletion_request_id=req.id,
+            from_status=None,
+            to_status=LifecycleStatus.AUTHORIZED.value,
+            actor_type="backend_guard",
+        )
+
+        connector = self._resolve_connector(
+            user_id=user_id,
+            campaign=campaign,
+            platform_slug=platform_slug,
+            decision=decision,
+        )
+        if isinstance(connector, BrowserSessionConnector):
+            try:
+                connector._sessions.assert_not_blocked(user_id, platform_slug)
+            except SessionBlockedError as exc:
+                attempt_err = str(exc)
+                self._repo.update_deletion_request(
+                    user_id,
+                    req.id,
+                    {
+                        "status": LifecycleStatus.BLOCKED_BY_PLATFORM,
+                        "last_error_code": "blocked_cooldown_active",
+                        "last_error_message": redact_secrets(attempt_err),
+                        "next_retry_at": None,
+                    },
+                )
+                self._repo.update_footprint_fields(
+                    user_id, footprint_id, {"status": LifecycleStatus.BLOCKED_BY_PLATFORM}
+                )
+                updated_req = self._repo.get_deletion_request_by_idempotency(user_id, idem_key)
+                assert updated_req is not None
+                return updated_req
+            connector._sessions.wipe_expired_sessions(user_id, platform_slug)
+
+        self._rate_limiter.check_and_consume(str(user_id), platform_slug.value)
+
+        attempt = await connector.delete_content(
+            user_id=user_id,
+            external_item_id=fp.external_item_id or "",
+            source_url=fp.source_url,
+        )
+
+        if attempt.success:
+            next_status = LifecycleStatus.SUBMITTED
+            self._repo.update_deletion_request(
+                user_id,
+                req.id,
+                {"status": next_status, "external_request_id": attempt.external_request_id},
+            )
+            self._repo.update_footprint_fields(user_id, footprint_id, {"status": next_status})
+        elif attempt.blocked_by_platform or attempt.login_outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
+            next_status = LifecycleStatus.BLOCKED_BY_PLATFORM
+            self._repo.update_deletion_request(
+                user_id,
+                req.id,
+                {
+                    "status": next_status,
+                    "last_error_code": attempt.error_code or "blocked_by_platform",
+                    "last_error_message": redact_secrets(attempt.status_note),
+                    "next_retry_at": None,
+                },
+            )
+            self._repo.update_footprint_fields(user_id, footprint_id, {"status": next_status})
+        elif attempt.requires_user_action or attempt.login_outcome == LoginOutcome.NEEDS_USER:
+            next_status = LifecycleStatus.NEEDS_USER_ACTION
+            self._repo.update_deletion_request(
+                user_id,
+                req.id,
+                {
+                    "status": next_status,
+                    "last_error_code": attempt.error_code or "needs_user_challenge",
+                    "last_error_message": redact_secrets(attempt.status_note),
+                    "next_retry_at": None,
+                },
+            )
+            self._repo.update_footprint_fields(user_id, footprint_id, {"status": next_status})
+        else:
+            # Zero retry on failed platform mutations: record once and skip
+            next_status = LifecycleStatus.FAILED
+            self._repo.update_deletion_request(
+                user_id,
+                req.id,
+                {
+                    "status": next_status,
+                    "last_error_code": attempt.error_code or "mutation_failed",
+                    "last_error_message": redact_secrets(attempt.status_note),
+                    "next_retry_at": None,
+                },
+            )
+            self._repo.update_footprint_fields(user_id, footprint_id, {"status": next_status})
+
+        self._repo.add_request_event(
+            user_id=user_id,
+            deletion_request_id=req.id,
+            from_status=LifecycleStatus.AUTHORIZED.value,
+            to_status=next_status.value,
+            actor_type="agent",
+            event_payload={
+                "error_code": attempt.error_code,
+                "note": redact_secrets(attempt.status_note),
+            },
+        )
+        self._audit(
+            user_id=user_id,
+            action="execution.delete_content",
+            resource_type="deletion_request",
+            resource_id=req.id,
+            decision="executed" if attempt.success else "aborted",
+            reason=attempt.status_note,
+        )
+        updated_req = self._repo.get_deletion_request_by_idempotency(user_id, idem_key)
+        assert updated_req is not None
+        return updated_req
+
+    def validate_account_deletion_guard(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        vault_id: UUID,
+        consent_id: UUID,
+    ) -> None:
+        """Hard guard blocking irreversible account deletion without explicit confirmation."""
+        consent = self._repo.get_consent(user_id, consent_id)
+        if consent is None:
+            raise ConsentViolationError("Account deletion consent record not found.")
+        validate_account_deletion_authorization(
+            user_id=user_id,
+            campaign_id=campaign_id,
+            vault_id=vault_id,
+            consent=consent,
+        )
+
+    # ------------------------------------------------------------------
+    # Verification & Workflow Tools
+    # ------------------------------------------------------------------
+
+    async def verify_footprint_removal(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        footprint_id: UUID,
+        platform_slug: PlatformSlug,
+        deletion_request_id: UUID | None = None,
+    ) -> VerificationResultRead:
+        """Run honest dual-view removal verification."""
+        campaign = self._require_campaign(user_id, campaign_id)
+        fp = self._repo.get_footprint(user_id, footprint_id)
+        if fp is None or fp.campaign_id != campaign_id:
+            raise ToolAuthorizationError("Footprint not found.")
+
+        decision = self.resolve_campaign_platform_mode(
+            user_id=user_id, campaign=campaign, platform_slug=platform_slug
+        )
+        logger.info(
+            "run_mode stage=verification campaign_id=%s platform=%s mode=%s reason=%s",
+            campaign_id,
+            platform_slug.value,
+            decision.mode,
+            decision.reason,
+        )
+        connector = self._resolve_connector(
+            user_id=user_id,
+            campaign=campaign,
+            platform_slug=platform_slug,
+            decision=decision,
+        )
+        probe = await connector.verify_item_removal(
+            external_item_id=fp.external_item_id,
+            source_url=fp.source_url,
+            user_id=user_id,
+        )
+
+        check_method = "dual_view"
+        result = self._repo.add_verification_result(
+            user_id=user_id,
+            footprint_id=footprint_id,
+            deletion_request_id=deletion_request_id,
+            outcome=probe.outcome,
+            check_method=check_method,
+            http_status=probe.http_status,
+            api_confirmed_absent=probe.api_confirmed_absent,
+            notes=probe.notes,
+        )
+
+        if probe.outcome == VerificationOutcome.CONFIRMED_REMOVED:
+            self._repo.update_footprint_fields(
+                user_id, footprint_id, {"status": LifecycleStatus.VERIFIED}
+            )
+            if deletion_request_id:
+                self._repo.update_deletion_request(
+                    user_id, deletion_request_id, {"status": LifecycleStatus.VERIFIED}
+                )
+        elif probe.outcome == VerificationOutcome.INCONCLUSIVE:
+            self._repo.update_footprint_fields(
+                user_id, footprint_id, {"status": LifecycleStatus.INCONCLUSIVE}
+            )
+
+        self._audit(
+            user_id=user_id,
+            action="verification.check",
+            resource_type="footprint",
+            resource_id=footprint_id,
+            decision="executed",
+            reason=f"Outcome={probe.outcome.value}",
+        )
+        return result
+
+    def transition_campaign_status(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        target_status: LifecycleStatus,
+    ) -> CampaignRead:
+        campaign = self._require_campaign(user_id, campaign_id)
+        assert_valid_transition(campaign.status, target_status)
+        fps = self._repo.list_footprints(user_id, campaign_id=campaign_id)
+        stats = {
+            "total_footprints": len(fps),
+            "confirmed_matches": sum(
+                1 for f in fps if f.match_classification == MatchClassification.CONFIRMED_MATCH
+            ),
+            "verified_removals": sum(1 for f in fps if f.status == LifecycleStatus.VERIFIED),
+            "needs_user_action": sum(
+                1 for f in fps if f.status == LifecycleStatus.NEEDS_USER_ACTION
+            ),
+        }
+        updated = self._repo.update_campaign_status(
+            user_id, campaign_id, target_status, summary_stats=stats
+        )
+        assert updated is not None
+        return updated

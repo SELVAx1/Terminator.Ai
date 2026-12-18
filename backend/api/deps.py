@@ -1,0 +1,193 @@
+"""FastAPI dependencies wiring Vault CredentialProvider, SessionManager, and Browser Connectors."""
+
+import tempfile
+from functools import lru_cache
+from pathlib import Path
+
+from fastapi import Depends
+
+from backend.config import Settings, get_settings
+from backend.database.client import get_supabase_service_client
+from backend.database.repositories import (
+    InMemoryRepository,
+    SupabaseRepository,
+    TerminatorRepository,
+)
+from backend.integrations.social_media.browser.connector import BrowserSessionConnector
+from backend.integrations.social_media.browser.playwright_page import create_playwright_page_factory
+from backend.integrations.social_media.browser.selectors import PLATFORM_SELECTORS
+from backend.integrations.social_media.browser.session_manager import SessionManager
+from backend.integrations.social_media.registry import SocialConnectorRegistry
+from backend.schemas.domain import PlatformSlug
+from backend.security.encryption import TokenEncryptor
+from backend.security.rate_limiter import PlatformRateLimiter
+from backend.security.vault import CredentialProvider
+from backend.services.audit_service import AuditService
+from backend.services.connect_session_service import ConnectSessionService
+from backend.services.conversation_service import ConversationService
+from backend.services.event_bus import CampaignEventBus
+from backend.services.rag_service import RAGPolicyService
+from backend.tools.gateway import ToolGateway
+
+
+@lru_cache
+def _get_in_memory_repo() -> InMemoryRepository:
+    return InMemoryRepository()
+
+
+@lru_cache
+def get_rate_limiter() -> PlatformRateLimiter:
+    return PlatformRateLimiter()
+
+
+@lru_cache
+def get_rag_service() -> RAGPolicyService:
+    return RAGPolicyService()
+
+
+def get_repository(settings: Settings = Depends(get_settings)) -> TerminatorRepository:
+    client = get_supabase_service_client(settings)
+    if client is not None:
+        return SupabaseRepository(client)
+    return _get_in_memory_repo()
+
+
+def get_token_encryptor(settings: Settings = Depends(get_settings)) -> TokenEncryptor | None:
+    if not settings.token_encryption_key or settings.token_encryption_key.startswith("REPLACE_WITH"):
+        return None
+    return TokenEncryptor(settings.token_encryption_key)
+
+
+def get_credential_provider(
+    repo: TerminatorRepository = Depends(get_repository),
+    encryptor: TokenEncryptor | None = Depends(get_token_encryptor),
+) -> CredentialProvider | None:
+    if encryptor is None:
+        return None
+    return CredentialProvider(repo=repo, encryptor=encryptor)
+
+
+@lru_cache
+def _cached_session_manager(
+    mode: str,
+    profile_root: str,
+    ttl_hours: int,
+    max_session_actions: int,
+    daily_cap: int,
+    headless: bool,
+    enable_live_browser: bool,
+) -> SessionManager:
+    # Persist live browser contexts & _live_pages across requests in both InMemory and Supabase modes
+    # Persist live browser contexts & _live_pages across requests in both InMemory and Supabase modes.
+    # In non-live/test environments without an explicit profile_root, keep persistent profiles inside temp
+    # so automated tests never touch read-only OS AppData directories.
+    effective_root = profile_root or (
+        None
+        if enable_live_browser
+        else str(Path(tempfile.gettempdir()) / "terminator-test-profiles")
+    )
+    return SessionManager(
+        repo=_get_in_memory_repo(),
+        profile_root=effective_root,
+        session_ttl_hours=ttl_hours,
+        max_actions_per_session=max_session_actions,
+        daily_cap_per_account=daily_cap,
+        page_factory=(
+            create_playwright_page_factory(headless=headless)
+            if enable_live_browser
+            else None
+        ),
+        visible_page_factory=(
+            create_playwright_page_factory(headless=False)
+            if enable_live_browser
+            else None
+        ),
+    )
+
+
+def get_session_manager(
+    settings: Settings = Depends(get_settings),
+    repo: TerminatorRepository = Depends(get_repository),
+) -> SessionManager:
+    mode = "memory" if isinstance(repo, InMemoryRepository) else "supabase"
+    mgr = _cached_session_manager(
+        mode,
+        settings.browser_profile_root,
+        settings.session_ttl_hours,
+        settings.max_destructive_actions_per_session,
+        settings.daily_action_cap_per_account,
+        settings.browser_headless,
+        settings.app_env != "test",
+    )
+    mgr._repo = repo
+    return mgr
+
+
+def get_connector_registry(
+    repo: TerminatorRepository = Depends(get_repository),
+    encryptor: TokenEncryptor | None = Depends(get_token_encryptor),
+    session_manager: SessionManager = Depends(get_session_manager),
+) -> SocialConnectorRegistry:
+    registry = SocialConnectorRegistry()
+    if encryptor is not None:
+        cred_provider = CredentialProvider(repo=repo, encryptor=encryptor)
+        for slug in (
+            PlatformSlug.TWITTER,
+            PlatformSlug.INSTAGRAM,
+            PlatformSlug.FACEBOOK,
+            PlatformSlug.REDDIT,
+        ):
+            registry.register(
+                BrowserSessionConnector(
+                    selectors=PLATFORM_SELECTORS[slug],
+                    credential_provider=cred_provider,
+                    session_manager=session_manager,
+                )
+            )
+    return registry
+
+
+def get_audit_service(
+    repo: TerminatorRepository = Depends(get_repository),
+) -> AuditService:
+    return AuditService(repo)
+
+
+def get_tool_gateway(
+    repo: TerminatorRepository = Depends(get_repository),
+    connectors: SocialConnectorRegistry = Depends(get_connector_registry),
+    rate_limiter: PlatformRateLimiter = Depends(get_rate_limiter),
+    rag_service: RAGPolicyService = Depends(get_rag_service),
+) -> ToolGateway:
+    return ToolGateway(
+        repo=repo,
+        connectors=connectors,
+        rate_limiter=rate_limiter,
+        rag_service=rag_service,
+    )
+
+
+@lru_cache
+def get_event_bus() -> CampaignEventBus:
+    return CampaignEventBus()
+
+
+@lru_cache
+def get_connect_session_service() -> ConnectSessionService:
+    return ConnectSessionService()
+
+
+def get_conversation_service(
+    repo: TerminatorRepository = Depends(get_repository),
+    gateway: ToolGateway = Depends(get_tool_gateway),
+    event_bus: CampaignEventBus = Depends(get_event_bus),
+    settings: Settings = Depends(get_settings),
+    encryptor: TokenEncryptor | None = Depends(get_token_encryptor),
+) -> ConversationService:
+    return ConversationService(
+        repo=repo,
+        gateway=gateway,
+        event_bus=event_bus,
+        settings=settings,
+        encryptor=encryptor,
+    )

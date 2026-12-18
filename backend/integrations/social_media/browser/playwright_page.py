@@ -1,0 +1,592 @@
+"""Live Playwright BrowserPage adapter for ephemeral 0700 persistent Chromium contexts."""
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import re
+import threading
+import time
+from collections.abc import Callable, Coroutine
+from pathlib import Path
+from typing import Any, TypeVar
+from urllib.parse import urlparse
+
+from backend.integrations.social_media.base import DiscoveredItem
+from backend.schemas.domain import ContentType
+from backend.security.sanitization import sanitize_challenge_url
+
+logger = logging.getLogger(__name__)
+REACHABILITY_PROBE_TIMEOUT_MS: int = 15_000
+T = TypeVar("T")
+
+try:
+    from playwright.async_api import Error as _PlaywrightError  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - optional extra
+    _PlaywrightError = ()  # type: ignore[assignment,misc]
+
+_BROWSER_SAFE_ERRORS: tuple[type[BaseException], ...] = (
+    RuntimeError,
+    TimeoutError,
+    ValueError,
+    OSError,
+    *(() if _PlaywrightError == () else (_PlaywrightError,)),
+)
+_PERMALINK_RE = re.compile(r"/(?:status|p|reel|posts|comments)/([A-Za-z0-9_-]+)")
+_COMMA_OUTSIDE_QUOTES_RE = re.compile(r',(?=(?:[^"]*"[^"]*")*[^"]*$)')
+
+
+def _split_selectors(selector: str) -> list[str]:
+    parts = [s.strip() for s in _COMMA_OUTSIDE_QUOTES_RE.split(selector) if s.strip()]
+    return parts or [selector]
+
+
+def _derive_item_id(url: str) -> str:
+    match = _PERMALINK_RE.search(url)
+    if match:
+        return match.group(1)
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+
+
+def _derive_handle(url: str) -> str | None:
+    parsed = urlparse(url)
+    parts = [p for p in parsed.path.split("/") if p]
+    if not parts:
+        return None
+    if parts[0] in ("user", "u") and len(parts) > 1:
+        return parts[1].lstrip("@")
+    if parts[0] not in ("i", "explore", "home", "p", "reel"):
+        return parts[0].lstrip("@")
+    return None
+
+
+class _PlaywrightLoopThread:
+    """Hosts a ProactorEventLoop on Windows so uvicorn --reload SelectorEventLoop can drive Playwright."""
+
+    def __init__(self) -> None:
+        self._ready = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread = threading.Thread(target=self._run_loop, daemon=True, name="pw-browser-loop")
+        self._thread.start()
+        self._ready.wait(timeout=5.0)
+
+    def _run_loop(self) -> None:
+        loop = (
+            asyncio.ProactorEventLoop()  # type: ignore[attr-defined]
+            if os.name == "nt" and hasattr(asyncio, "ProactorEventLoop")
+            else asyncio.new_event_loop()
+        )
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            loop.close()
+
+    async def call(self, coro: Coroutine[Any, Any, T]) -> T:
+        if self._loop is None:
+            raise RuntimeError("Playwright event loop thread is not initialized.")
+        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return await asyncio.wrap_future(fut)
+
+    def stop(self) -> None:
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._loop = None
+
+
+class PlaywrightBrowserPage:
+    """Async Playwright wrapper implementing the BrowserSessionConnector page protocol."""
+
+    def __init__(
+        self,
+        *,
+        profile_dir: Path,
+        headless: bool = True,
+        playwright_starter: Callable[[], Any] | None = None,
+    ) -> None:
+        self._profile_dir = profile_dir
+        self._headless = headless
+        self._playwright_starter = playwright_starter
+        self._pw: Any = None
+        self._context: Any = None
+        self._page: Any = None
+        self._url: str = "about:blank"
+        self.browser_channel: str = "unknown"
+        self.last_reachability_status: int | None = None
+        self.last_reachability_error: str | None = None
+        self.last_reachability_elapsed_ms: int | None = None
+        self._loop_thread: _PlaywrightLoopThread | None = (
+            _PlaywrightLoopThread() if playwright_starter is None else None
+        )
+
+    async def _on_pw_loop(self, coro: Coroutine[Any, Any, T]) -> T:
+        if self._loop_thread is not None:
+            return await self._loop_thread.call(coro)
+        return await coro
+
+    @property
+    def url(self) -> str:
+        if self._page is not None and self._loop_thread is None:
+            with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+                self._url = str(self._page.url or self._url)
+        return self._url
+
+    async def refresh_url(self) -> str:
+        """Read current live browser URL across the Playwright thread loop."""
+
+        async def _do() -> str:
+            if self._page is None:
+                return self._url
+            return str(self._page.url or self._url)
+
+        with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+            self._url = await self._on_pw_loop(_do())
+        return self._url
+
+    async def _ensure_context_inner(self) -> Any:
+        if self._context is not None:
+            return self._context
+
+        if self._playwright_starter is not None:
+            self._pw = await self._playwright_starter()
+        else:
+            from playwright.async_api import async_playwright
+
+            self._pw = await async_playwright().start()
+
+        self._profile_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self._context = await self._pw.chromium.launch_persistent_context(
+                user_data_dir=str(self._profile_dir),
+                headless=self._headless,
+                viewport={"width": 1280, "height": 840},
+                channel="chrome",
+            )
+            self.browser_channel = "chrome"
+        except (*_BROWSER_SAFE_ERRORS, TypeError) as exc:
+            logger.warning(
+                "Installed Chrome channel unavailable (%s); falling back to bundled Chromium.",
+                type(exc).__name__,
+            )
+            self._context = await self._pw.chromium.launch_persistent_context(
+                user_data_dir=str(self._profile_dir),
+                headless=self._headless,
+                viewport={"width": 1280, "height": 840},
+            )
+            self.browser_channel = "chromium"
+        return self._context
+
+    async def _ensure_page_inner(self) -> Any:
+        if self._page is not None:
+            return self._page
+
+        ctx = await self._ensure_context_inner()
+        pages = getattr(ctx, "pages", [])
+        self._page = pages[0] if pages else await ctx.new_page()
+        return self._page
+
+    async def hydrate_session(
+        self, cookies: list[dict[str, Any]], origins: list[dict[str, Any]] | None = None
+    ) -> None:
+        """Hydrate persistent 0700 Chromium context with validated cookies and origin localStorage."""
+
+        async def _do() -> None:
+            await self._ensure_page_inner()
+            if cookies and hasattr(self._context, "add_cookies"):
+                await self._context.add_cookies(cookies)
+            if origins and hasattr(self._context, "add_init_script"):
+                payload = json.dumps(origins)
+                script = (
+                    "(() => {"
+                    f"const origins = {payload};"
+                    "for (const entry of origins) {"
+                    "  if (window.location.origin === entry.origin && Array.isArray(entry.localStorage)) {"
+                    "    for (const kv of entry.localStorage) {"
+                    "      try { window.localStorage.setItem(kv.name, kv.value); } catch (e) {}"
+                    "    }"
+                    "  }"
+                    "}"
+                    "})();"
+                )
+                await self._context.add_init_script(script)
+
+        await self._on_pw_loop(_do())
+
+    async def export_storage_state(self) -> dict[str, Any]:
+        """Extract current Playwright storageState from the active browser context."""
+
+        async def _do() -> dict[str, Any]:
+            if self._context is None:
+                return {"cookies": [], "origins": []}
+            if hasattr(self._context, "storage_state"):
+                state = await self._context.storage_state()
+                return dict(state) if isinstance(state, dict) else {"cookies": [], "origins": []}
+            cookies = list(getattr(self._context, "cookies", []))
+            return {"cookies": cookies, "origins": []}
+
+        with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+            return await self._on_pw_loop(_do())
+        return {"cookies": [], "origins": []}
+
+    async def get_context_cookies(self) -> list[dict[str, Any]]:
+        """Read every cookie currently held by the browser context without URL/domain filtering."""
+
+        async def _do() -> list[dict[str, Any]]:
+            if self._context is None:
+                logger.info("get_context_cookies: context is None; returning empty cookie list")
+                return []
+            if not hasattr(self._context, "cookies"):
+                return []
+            raw = (
+                await self._context.cookies()
+                if callable(self._context.cookies)
+                else list(self._context.cookies)
+            )
+            return [dict(c) for c in (raw or []) if isinstance(c, dict)]
+
+        try:
+            return await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS as exc:
+            logger.warning("get_context_cookies failed: %s: %s", type(exc).__name__, exc)
+            return []
+
+    async def check_reachability(
+        self, url: str = "https://www.google.com/generate_204"
+    ) -> bool:
+        """Probe generate_204 via context.request (no page created/navigated) with 15s timeout."""
+        timeout_ms = REACHABILITY_PROBE_TIMEOUT_MS
+        self.last_reachability_status = None
+        self.last_reachability_error = None
+        self.last_reachability_elapsed_ms = None
+
+        async def _launch_ctx() -> Any:
+            return await self._ensure_context_inner()
+
+        try:
+            ctx = await self._on_pw_loop(_launch_ctx())
+        except _BROWSER_SAFE_ERRORS as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            self.last_reachability_error = err
+            logger.info(
+                "reachability_probe target_url=%s timeout_ms=%d outcome=unreachable elapsed_ms=0 status=none error=%s",
+                url,
+                timeout_ms,
+                err,
+            )
+            return False
+
+        logger.info(
+            "reachability_probe starting target_url=%s timeout_ms=%d browser_channel=%s",
+            url,
+            timeout_ms,
+            self.browser_channel,
+        )
+
+        async def _api_probe() -> tuple[int | None, int]:
+            t0 = time.perf_counter()
+            response = await ctx.request.get(url, timeout=timeout_ms)
+            elapsed = max(1, int((time.perf_counter() - t0) * 1000))
+            return getattr(response, "status", None), elapsed
+
+        t_outer = time.perf_counter()
+        try:
+            status, elapsed_ms = await self._on_pw_loop(_api_probe())
+            self.last_reachability_status = status
+            self.last_reachability_elapsed_ms = elapsed_ms
+            if status == 204:
+                logger.info(
+                    "reachability_probe outcome=reachable target_url=%s timeout_ms=%d elapsed_ms=%d status=%s browser_channel=%s",
+                    url,
+                    timeout_ms,
+                    elapsed_ms,
+                    status,
+                    self.browser_channel,
+                )
+                return True
+            err = f"UnexpectedHTTPStatus: HTTP {status} from {url}"
+            self.last_reachability_error = err
+            logger.info(
+                "reachability_probe outcome=unreachable target_url=%s timeout_ms=%d elapsed_ms=%d status=%s browser_channel=%s error=%s",
+                url,
+                timeout_ms,
+                elapsed_ms,
+                status,
+                self.browser_channel,
+                err,
+            )
+            return False
+        except _BROWSER_SAFE_ERRORS as exc:
+            elapsed_ms = max(1, int((time.perf_counter() - t_outer) * 1000))
+            err = f"{type(exc).__name__}: {exc}"
+            self.last_reachability_elapsed_ms = elapsed_ms
+            self.last_reachability_error = err
+            logger.info(
+                "reachability_probe outcome=unreachable target_url=%s timeout_ms=%d elapsed_ms=%d status=%s browser_channel=%s error=%s",
+                url,
+                timeout_ms,
+                elapsed_ms,
+                self.last_reachability_status,
+                self.browser_channel,
+                err,
+            )
+            return False
+
+    async def goto(self, url: str) -> None:
+        async def _do() -> str:
+            page = await self._ensure_page_inner()
+            await page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+            await page.wait_for_timeout(500)
+            return str(page.url or url)
+
+        try:
+            self._url = await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS as exc:
+            detail = str(exc) or type(exc).__name__
+            raise RuntimeError(f"Browser navigation failed: {detail}") from exc
+
+    async def has_selector(self, selector: str) -> bool:
+        parts = _split_selectors(selector)
+
+        async def _do() -> bool:
+            page = await self._ensure_page_inner()
+            for part in parts:
+                with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+                    if await page.locator(part).first.count() > 0:
+                        return True
+            return False
+
+        try:
+            return await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS:
+            return False
+
+    async def _resolve_locator(self, page: Any, selector: str) -> Any:
+        parts = _split_selectors(selector)
+        if len(parts) > 1:
+            for part in parts:
+                cand = page.locator(part).first
+                with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+                    if await cand.count() > 0 and (
+                        not hasattr(cand, "is_visible") or await cand.is_visible()
+                    ):
+                        return cand
+        return page.locator(parts[0] if parts else selector).first
+
+    async def fill_input(self, selector: str, value: str) -> None:
+        async def _do(secret_val: str) -> None:
+            page = await self._ensure_page_inner()
+            loc = await self._resolve_locator(page, selector)
+            await loc.wait_for(state="visible", timeout=10_000)
+            await loc.fill(secret_val, timeout=15_000)
+
+        try:
+            await self._on_pw_loop(_do(value))
+        except _BROWSER_SAFE_ERRORS as exc:
+            # Never include secret value in any raised exception message
+            clean_url = sanitize_challenge_url(self._url)
+            raise RuntimeError(
+                f"Browser input fill failed on '{selector}' at {clean_url}: {type(exc).__name__}"
+            ) from None
+        finally:
+            value = ""
+            del value
+
+    async def click(self, selector: str) -> None:
+        async def _do() -> str:
+            page = await self._ensure_page_inner()
+            loc = await self._resolve_locator(page, selector)
+            try:
+                await loc.click(timeout=10_000)
+            except _BROWSER_SAFE_ERRORS:
+                if "submit" in selector.lower() or "login" in selector.lower():
+                    await page.keyboard.press("Enter")
+                else:
+                    raise
+            await page.wait_for_timeout(800)
+            return str(page.url or self._url)
+
+        try:
+            self._url = await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS as exc:
+            detail = str(exc) or type(exc).__name__
+            raise RuntimeError(f"Browser click failed on '{selector}': {detail}") from exc
+
+    async def dismiss_cookie_banners(self) -> None:
+        """Best-effort dismissal of common EU/platform cookie overlays before login interaction."""
+        cookie_selectors = (
+            'button:has-text("Allow all cookies")',
+            'button:has-text("Accept all")',
+            'button:has-text("Accept All")',
+            'button:has-text("Decline optional cookies")',
+        )
+
+        async def _do() -> None:
+            page = await self._ensure_page_inner()
+            for sel in cookie_selectors:
+                loc = page.locator(sel).first
+                with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+                    if await loc.count() > 0 and await loc.is_visible():
+                        await loc.click(timeout=3_000)
+                        await page.wait_for_timeout(400)
+                        break
+
+        with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+            await self._on_pw_loop(_do())
+
+    async def wait_for_selector(self, selector: str, timeout_ms: int = 8_000) -> bool:
+        parts = _split_selectors(selector)
+
+        async def _do() -> bool:
+            page = await self._ensure_page_inner()
+            per_try = max(1_000, timeout_ms // max(1, len(parts)))
+            for part in parts:
+                with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+                    await page.locator(part).first.wait_for(state="visible", timeout=per_try)
+                    return True
+            return False
+
+        try:
+            return await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS:
+            return False
+
+    async def screenshot_masked(self, mask_selectors: list[str]) -> bytes | None:
+        if not mask_selectors:
+            return None
+
+        async def _do() -> bytes | None:
+            page = await self._ensure_page_inner()
+            masks = [page.locator(sel) for sel in mask_selectors]
+            return await page.screenshot(mask=masks)
+
+        try:
+            return await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS:
+            return None
+
+    async def extract_feed_items(self, max_items: int = 50) -> list[DiscoveredItem]:
+        script = """
+        (limit) => {
+            const origin = window.location.origin;
+            const nodes = Array.from(
+                document.querySelectorAll('article, [role="article"], shreddit-post')
+            ).slice(0, limit);
+            return nodes.map((el) => {
+                const links = Array.from(el.querySelectorAll('a[href]'))
+                    .map((a) => a.getAttribute('href') || '')
+                    .filter((h) => /\\/(status|p|reel|posts|comments)\\//.test(h));
+                const rawHref = links[0] || '';
+                const absUrl = rawHref.startsWith('http')
+                    ? rawHref
+                    : (rawHref ? origin + rawHref : window.location.href);
+                return {
+                    source_url: absUrl,
+                    text: (el.innerText || '').trim().slice(0, 800),
+                };
+            });
+        }
+        """
+
+        async def _do() -> Any:
+            page = await self._ensure_page_inner()
+            return await page.evaluate(script, max_items)
+
+        try:
+            raw_rows = await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS:
+            raw_rows = []
+
+        results: list[DiscoveredItem] = []
+        seen_urls: set[str] = set()
+        for row in raw_rows or []:
+            src = str(row.get("source_url") or "").strip()
+            if not src or src in seen_urls:
+                continue
+            seen_urls.add(src)
+            results.append(
+                DiscoveredItem(
+                    external_item_id=_derive_item_id(src),
+                    content_type=ContentType.POST,
+                    source_url=src,
+                    text_content=str(row.get("text") or src),
+                    author_handle=_derive_handle(src),
+                    metadata={"extracted_via": "playwright"},
+                )
+            )
+        return results[:max_items]
+
+    async def extract_profile_items(
+        self,
+        *,
+        username: str | None = None,
+        profile_url: str | None = None,
+    ) -> list[DiscoveredItem]:
+        target_url = profile_url
+        if not target_url and username:
+            parsed = urlparse(self.url)
+            origin = (
+                f"{parsed.scheme}://{parsed.netloc}"
+                if parsed.scheme and parsed.netloc
+                else "https://x.com"
+            )
+            clean_handle = username.lstrip("@")
+            prefix = "/user/" if "reddit.com" in origin else "/"
+            target_url = f"{origin}{prefix}{clean_handle}"
+
+        if target_url:
+            try:
+                await self.goto(target_url)
+            except _BROWSER_SAFE_ERRORS:
+                return []
+
+        feed = await self.extract_feed_items(max_items=10)
+        if feed:
+            return feed
+        if target_url:
+            return [
+                DiscoveredItem(
+                    external_item_id=_derive_item_id(target_url),
+                    content_type=ContentType.PROFILE,
+                    source_url=target_url,
+                    text_content=f"Profile page for {username or _derive_handle(target_url) or target_url}",
+                    author_handle=(username.lstrip("@") if username else _derive_handle(target_url)),
+                    metadata={"extracted_via": "playwright"},
+                )
+            ]
+        return []
+
+    async def close(self) -> None:
+        async def _do() -> None:
+            if self._context is not None:
+                with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+                    await self._context.close()
+                self._context = None
+                self._page = None
+            if self._pw is not None:
+                with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+                    await self._pw.stop()
+                self._pw = None
+
+        await self._on_pw_loop(_do())
+        if self._loop_thread is not None:
+            self._loop_thread.stop()
+
+    def close_background(self) -> None:
+        """Schedule async close safely from synchronous cleanup paths."""
+        with contextlib.suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            loop.create_task(self.close())
+
+
+def create_playwright_page_factory(
+    *, headless: bool = True
+) -> Callable[[Path], PlaywrightBrowserPage]:
+    """Build a lazy per-profile Chromium page factory for SessionManager."""
+    return lambda profile_dir: PlaywrightBrowserPage(
+        profile_dir=profile_dir,
+        headless=headless,
+    )

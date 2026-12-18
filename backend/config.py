@@ -1,0 +1,57 @@
+"""Application configuration loaded from environment variables."""
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed runtime settings for Terminator."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    agent_framework: Literal["google_adk", "azure_foundry"] = "google_adk"
+    app_env: Literal["development", "staging", "production", "test"] = "development"
+    app_host: str = "0.0.0.0"
+    app_port: int = 8000
+    cors_origins: str = "http://localhost:5173"
+
+    # Security & Vault Encryption
+    token_encryption_key: str = ""
+    supabase_url: str = ""
+    supabase_anon_key: str = ""
+    supabase_service_role_key: str = ""
+    supabase_jwt_secret: str = ""
+
+    # Browser Session & Documented Rate-Limit Controls
+    browser_profile_root: str = ""
+    session_ttl_hours: int = 24
+    # Configurable fallback TTL for persistent browser profile sessions when the session cookie
+    # carries no usable expiry (must never fall back to 24 hours).
+    persistent_session_fallback_days: int = 30
+    connect_session_timeout_seconds: int = 300
+    max_destructive_actions_per_session: int = 40
+    daily_action_cap_per_account: int = 100
+    # Fixed client-side rate limit between destructive mutations (not a timing heuristic).
+    mutation_rate_limit_seconds: float = 30.0
+    browser_headless: bool = True
+
+    # Framework Configuration
+    google_api_key: str = ""
+    adk_default_model: str = "gemini-2.5-pro"
+    azure_foundry_project_endpoint: str = ""
+    azure_foundry_model_deployment: str = "gpt-4.1"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

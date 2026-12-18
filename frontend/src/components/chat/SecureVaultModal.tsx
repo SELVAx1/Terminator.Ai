@@ -1,0 +1,535 @@
+import React, { useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+  Lock,
+  Trash2,
+  Upload,
+  X,
+  XCircle,
+} from "lucide-react";
+import { api } from "../../services/api";
+import {
+  BrowserSessionStatus,
+  ConnectSessionPoll,
+  PlatformSlug,
+  SessionExportInstructions,
+  VaultAccountStatus,
+} from "../../types/terminator";
+
+interface SecureVaultModalProps {
+  isOpen: boolean;
+  initialPlatform: PlatformSlug;
+  campaignId?: string;
+  accessToken: string;
+  vaultStatuses: VaultAccountStatus[];
+  sessionStatuses?: BrowserSessionStatus[];
+  onClose: () => void;
+  onUpdated: () => Promise<void>;
+}
+
+const PLATFORMS: { slug: PlatformSlug; label: string }[] = [
+  { slug: "twitter", label: "Twitter (X)" },
+  { slug: "instagram", label: "Instagram" },
+  { slug: "facebook", label: "Facebook" },
+  { slug: "reddit", label: "Reddit" },
+];
+
+export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
+  isOpen,
+  initialPlatform,
+  campaignId,
+  accessToken,
+  vaultStatuses,
+  sessionStatuses = [],
+  onClose,
+  onUpdated,
+}) => {
+  const [platform, setPlatform] = useState<PlatformSlug>(initialPlatform);
+  const [consentAccepted, setConsentAccepted] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Guided browser login state
+  const [activeFlow, setActiveFlow] = useState<ConnectSessionPoll | null>(null);
+
+  // Advanced fallback import state
+  const [showAdvancedFallback, setShowAdvancedFallback] = useState(false);
+  const [storageStateJson, setStorageStateJson] = useState("");
+  const [instructions, setInstructions] = useState<SessionExportInstructions | null>(null);
+
+  React.useEffect(() => {
+    setPlatform(initialPlatform);
+    setError(null);
+  }, [initialPlatform, isOpen]);
+
+  // Fetch export instructions only when advanced fallback drawer is opened
+  React.useEffect(() => {
+    if (!isOpen || !showAdvancedFallback) return;
+    let cancelled = false;
+    api
+      .getPlatformExportInstructions(accessToken, platform)
+      .then((res) => {
+        if (!cancelled) setInstructions(res);
+      })
+      .catch(() => {
+        if (!cancelled) setInstructions(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, platform, isOpen, showAdvancedFallback]);
+
+  // Poll connect-session every 2 seconds while flow is awaiting_login or challenge_detected
+  React.useEffect(() => {
+    if (!isOpen || !activeFlow) return;
+    if (activeFlow.status !== "awaiting_login" && activeFlow.status !== "challenge_detected") {
+      return;
+    }
+
+    const flowId = activeFlow.flow_id;
+    const flowPlatform = activeFlow.platform;
+    let stopped = false;
+
+    const timer = window.setInterval(async () => {
+      if (stopped) return;
+      try {
+        const poll = await api.getConnectSessionStatus(accessToken, flowPlatform, flowId);
+        if (stopped) return;
+        setActiveFlow(poll);
+        if (poll.status === "completed") {
+          setConsentAccepted(false);
+          await onUpdated();
+        }
+      } catch (err) {
+        if (!stopped) {
+          setError(err instanceof Error ? err.message : "Failed to poll login session");
+        }
+      }
+    }, 2000);
+
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [accessToken, activeFlow, isOpen, onUpdated]);
+
+  if (!isOpen) return null;
+
+  const vaultMap = new Map(vaultStatuses.map((v) => [v.platform_slug, v]));
+  const sessionMap = new Map(
+    sessionStatuses
+      .filter((s) => Boolean(s.platform_slug))
+      .map((s) => [s.platform_slug as PlatformSlug, s])
+  );
+  const selectedVault = vaultMap.get(platform);
+  const selectedSession = sessionMap.get(platform);
+  const selectedLabel = PLATFORMS.find((p) => p.slug === platform)?.label ?? platform;
+  const isBlocked =
+    selectedSession?.session_status === "blocked" &&
+    selectedSession.cooldown_until &&
+    new Date(selectedSession.cooldown_until).getTime() > Date.now();
+
+  const handleStartGuidedConnect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!consentAccepted) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const started = await api.startConnectSession(
+        accessToken,
+        platform,
+        { vault_consent_accepted: true },
+        campaignId
+      );
+      setActiveFlow({
+        ...started,
+        detail:
+          started.detail ||
+          `Browser window opened for ${selectedLabel}. Sign in to finish connecting.`,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to open login window");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCancelFlow = async () => {
+    if (!activeFlow) return;
+    setSubmitting(true);
+    try {
+      await api.cancelConnectSession(accessToken, activeFlow.platform, activeFlow.flow_id);
+      setActiveFlow(null);
+      await onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to cancel login window");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCloseModal = () => {
+    if (
+      activeFlow &&
+      (activeFlow.status === "awaiting_login" || activeFlow.status === "challenge_detected")
+    ) {
+      void api.cancelConnectSession(accessToken, activeFlow.platform, activeFlow.flow_id);
+      setActiveFlow(null);
+    }
+    onClose();
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    setStorageStateJson(text);
+    setError(null);
+  };
+
+  const handleFallbackImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!consentAccepted || !storageStateJson.trim()) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(storageStateJson) as Record<string, unknown>;
+      } catch {
+        throw new Error("Invalid JSON. Paste or upload a valid Playwright storageState JSON.");
+      }
+      await api.importSession(
+        accessToken,
+        platform,
+        {
+          storage_state: parsed,
+          vault_consent_accepted: consentAccepted,
+        },
+        campaignId
+      );
+      setStorageStateJson("");
+      setConsentAccepted(false);
+      await onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to verify and import session");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDelete = async (slug: PlatformSlug) => {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await api.deleteVaultLogin(accessToken, slug);
+      setActiveFlow(null);
+      await onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove connected session");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+      <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+        <div className="flex items-center justify-between border-b border-slate-800 pb-4">
+          <div className="flex items-center gap-2.5">
+            <KeyRound className="h-5 w-5 text-indigo-400" />
+            <div>
+              <h2 className="text-base font-semibold text-white">
+                Platform Session Vault (No Passwords)
+              </h2>
+              <p className="text-xs text-slate-400">
+                Sign in directly in an isolated 0700 browser window. Terminator never sees or
+                stores your password.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleCloseModal}
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="mt-4 grid grid-cols-2 gap-2">
+          {PLATFORMS.map((p) => {
+            const active = vaultMap.get(p.slug);
+            const sess = sessionMap.get(p.slug);
+            const selected = platform === p.slug;
+            const sessBlocked = sess?.session_status === "blocked";
+            return (
+              <div
+                key={p.slug}
+                onClick={() => {
+                  if (!activeFlow || activeFlow.status === "completed") {
+                    setPlatform(p.slug);
+                    setActiveFlow(null);
+                  }
+                }}
+                className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 text-xs transition ${
+                  selected
+                    ? "border-indigo-500 bg-indigo-500/15 text-white"
+                    : "border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700"
+                }`}
+              >
+                <div>
+                  <div className="font-semibold">{p.label}</div>
+                  <div
+                    className={`text-[11px] ${
+                      sessBlocked ? "text-amber-300" : "text-slate-400"
+                    }`}
+                  >
+                    {sessBlocked
+                      ? `Blocked cooldown (${sess?.block_type ?? "platform_block"})`
+                      : active
+                      ? `Connected · ${active.status}`
+                      : "Not connected"}
+                  </div>
+                </div>
+                {active && (
+                  <button
+                    type="button"
+                    title={`Delete ${p.label} session & destroy 0700 profile`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      void handleDelete(p.slug);
+                    }}
+                    className="rounded p-1 text-red-400 hover:bg-red-500/15"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {isBlocked && selectedSession && (
+          <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+            <div className="flex items-center gap-2 font-semibold">
+              <AlertTriangle className="h-4 w-4 text-amber-400" />
+              Account in Cooldown Window
+            </div>
+            <p className="mt-1 text-amber-100/90">
+              Reason: <span className="font-mono">{selectedSession.block_type}</span>. No
+              automated actions will run until{" "}
+              <span className="font-mono">
+                {new Date(selectedSession.cooldown_until ?? "").toLocaleString()}
+              </span>
+              .
+            </p>
+          </div>
+        )}
+
+        {selectedVault && !activeFlow && (
+          <div className="mt-4 flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+              <div>
+                <div className="font-semibold">{selectedLabel} (connected session)</div>
+                {selectedVault.session_expires_at && (
+                  <div className="text-[11px] text-emerald-200/80">
+                    Expires {new Date(selectedVault.session_expires_at).toLocaleString()}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Active Guided Browser Connect Card */}
+        {activeFlow ? (
+          <div className="mt-4 rounded-xl border border-indigo-500/40 bg-slate-950 p-4 text-xs">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                {activeFlow.status === "completed" ? (
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                ) : activeFlow.status === "failed" || activeFlow.status === "expired" ? (
+                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                ) : (
+                  <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-indigo-400" />
+                )}
+                <div>
+                  <div className="font-semibold text-white">
+                    {activeFlow.status === "completed"
+                      ? activeFlow.account_label ?? `${selectedLabel} connected`
+                      : activeFlow.status === "challenge_detected"
+                      ? `Verification challenge open for ${selectedLabel}`
+                      : activeFlow.status === "expired"
+                      ? "Browser login timed out"
+                      : activeFlow.status === "failed"
+                      ? "Connection failed"
+                      : `Browser login window opened for ${selectedLabel}`}
+                  </div>
+                  <p className="mt-1 text-slate-300">{activeFlow.detail}</p>
+                  {activeFlow.status === "completed" && activeFlow.session_expires_at && (
+                    <p className="mt-1 text-emerald-300">
+                      Session expires:{" "}
+                      {new Date(activeFlow.session_expires_at).toLocaleString()}
+                    </p>
+                  )}
+                  {(activeFlow.status === "awaiting_login" ||
+                    activeFlow.status === "challenge_detected") && (
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      Status: <span className="font-mono text-indigo-300">{activeFlow.status}</span>{" "}
+                      · Timeout {new Date(activeFlow.expires_at).toLocaleTimeString()}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <a
+                href={activeFlow.login_url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex shrink-0 items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
+              >
+                {selectedLabel} <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+
+            <div className="mt-3 flex justify-end gap-2">
+              {activeFlow.status === "awaiting_login" ||
+              activeFlow.status === "challenge_detected" ? (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleCancelFlow()}
+                  className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-1.5 font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveFlow(null)}
+                  className="rounded-lg border border-slate-700 px-3.5 py-1.5 font-medium text-slate-200 hover:bg-slate-800"
+                >
+                  Done
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={(e) => void handleStartGuidedConnect(e)} className="mt-4 space-y-3">
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={consentAccepted}
+                onChange={(e) => setConsentAccepted(e.target.checked)}
+                className="mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-500"
+              />
+              <span>
+                I authorize opening an isolated browser window on this machine to capture and
+                encrypt my authenticated {selectedLabel} session. No password is ever entered or
+                stored.
+              </span>
+            </label>
+
+            {error && (
+              <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                {error}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between pt-1">
+              <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                <Lock className="h-3 w-3" /> Isolated 0700 profile · Fernet-encrypted session
+              </span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={handleCloseModal}
+                  className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={!consentAccepted || submitting}
+                  className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {submitting ? "Opening Browser..." : `Connect ${selectedLabel}`}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* Secondary Advanced Fallback (export-instructions + import-session) */}
+        <details
+          className="mt-5 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs"
+          open={showAdvancedFallback}
+          onToggle={(e) => setShowAdvancedFallback((e.target as HTMLDetailsElement).open)}
+        >
+          <summary className="cursor-pointer font-medium text-slate-400 hover:text-slate-200">
+            Advanced Fallback: Manual storageState JSON Import
+          </summary>
+
+          {instructions && (
+            <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950 p-3">
+              <div className="font-semibold text-indigo-300">
+                Fallback instructions for {instructions.display_name}
+              </div>
+              <ol className="mt-1.5 list-decimal space-y-1 pl-4 text-slate-300">
+                {instructions.steps.map((step, idx) => (
+                  <li key={idx}>{step}</li>
+                ))}
+              </ol>
+              <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-slate-400">
+                <span>Required cookies:</span>
+                {instructions.required_cookies.map((c) => (
+                  <code key={c} className="rounded bg-slate-900 px-1.5 py-0.5 text-emerald-300">
+                    {c}
+                  </code>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <form onSubmit={(e) => void handleFallbackImport(e)} className="mt-3 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-slate-400">
+                Paste or upload exported storageState JSON (fallback only)
+              </span>
+              <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800">
+                <Upload className="h-3 w-3" /> Upload .json
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={(e) => void handleFileUpload(e)}
+                  className="hidden"
+                />
+              </label>
+            </div>
+            <textarea
+              rows={3}
+              value={storageStateJson}
+              onChange={(e) => setStorageStateJson(e.target.value)}
+              placeholder='{"cookies": [...], "origins": []}'
+              className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-white outline-none focus:border-indigo-500"
+            />
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={!consentAccepted || !storageStateJson.trim() || submitting}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+              >
+                Import Fallback JSON
+              </button>
+            </div>
+          </form>
+        </details>
+      </div>
+    </div>
+  );
+};

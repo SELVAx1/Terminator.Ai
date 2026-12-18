@@ -1,0 +1,386 @@
+"""Integration tests for BrowserSessionConnector (login, 3-step delete, challenges, dual-view verify)."""
+
+import json
+from uuid import UUID, uuid4
+
+import httpx
+from cryptography.fernet import Fernet
+
+from agents.shared.orchestration.pipeline import SharedAgentToolSet
+from backend.database.repositories import InMemoryRepository
+from backend.integrations.social_media.base import DiscoveredItem
+from backend.integrations.social_media.browser.connector import BrowserSessionConnector
+from backend.integrations.social_media.browser.selectors import TWITTER_SELECTORS
+from backend.integrations.social_media.browser.session_manager import SessionManager
+from backend.integrations.social_media.registry import SocialConnectorRegistry
+from backend.schemas.domain import (
+    AgentFramework,
+    CampaignCreate,
+    ConsentActionType,
+    ConsentGrantRequest,
+    ContentType,
+    IdentityProfileCreate,
+    LifecycleStatus,
+    LoginOutcome,
+    PlatformSlug,
+    VerificationOutcome,
+)
+from backend.security.encryption import TokenEncryptor
+from backend.security.vault import CredentialProvider
+from backend.tools.gateway import ToolGateway
+
+
+class MockBrowserPage:
+    """In-memory browser page simulating DOM states, challenges, blocks, and 3-step deletion."""
+
+    def __init__(self) -> None:
+        self.url = "about:blank"
+        self.logged_in = False
+        self.selectors: set[str] = set()
+        self.filled: list[tuple[str, str]] = []
+        self.deleted_urls: set[str] = set()
+        self.feed_items: list[DiscoveredItem] = []
+        self.challenge_on_item_url: str | None = None
+        self.block_on_item_url: str | None = None
+        self.skip_confirm_dialog = False
+
+    async def hydrate_session(self, cookies: list[dict], origins: list[dict]) -> None:
+        _ = origins
+        if cookies:
+            self.logged_in = True
+
+    async def goto(self, url: str) -> None:
+        self.url = url
+        self.selectors.clear()
+        if self.logged_in:
+            self.selectors.add(TWITTER_SELECTORS.authenticated_indicator)
+            if url == self.challenge_on_item_url:
+                self.selectors.add('input[data-testid="ocfEnterTextTextInput"]')
+            elif url == self.block_on_item_url:
+                self.selectors.add('text="Action blocked"')
+            elif url not in self.deleted_urls and "/status/" in url:
+                self.selectors.add(TWITTER_SELECTORS.feed_item_selector)
+                self.selectors.add(TWITTER_SELECTORS.menu_button)
+        else:
+            self.selectors.add(TWITTER_SELECTORS.username_input)
+            self.selectors.add(TWITTER_SELECTORS.password_input)
+            self.selectors.add(TWITTER_SELECTORS.submit_button)
+
+    async def has_selector(self, selector: str) -> bool:
+        return selector in self.selectors
+
+    async def fill_input(self, selector: str, value: str) -> None:
+        self.filled.append((selector, value))
+
+    async def click(self, selector: str) -> None:
+        if selector == TWITTER_SELECTORS.submit_button:
+            self.logged_in = True
+            self.selectors.clear()
+            self.selectors.add(TWITTER_SELECTORS.authenticated_indicator)
+        elif selector == TWITTER_SELECTORS.menu_button:
+            self.selectors.add(TWITTER_SELECTORS.delete_menu_item)
+        elif selector == TWITTER_SELECTORS.delete_menu_item and not self.skip_confirm_dialog:
+            self.selectors.add(TWITTER_SELECTORS.confirm_delete_button)
+        elif selector == TWITTER_SELECTORS.confirm_delete_button:
+            self.deleted_urls.add(self.url)
+            self.selectors.discard(TWITTER_SELECTORS.feed_item_selector)
+            self.selectors.add(TWITTER_SELECTORS.deletion_confirmed_indicator)
+
+    async def wait_for_selector(self, selector: str) -> bool:
+        return selector in self.selectors
+
+    async def extract_feed_items(self, max_items: int = 50) -> list[DiscoveredItem]:
+        return self.feed_items[:max_items]
+
+
+async def _no_pause(_seconds: float) -> None:
+    return None
+
+
+async def test_cookie_reuse_skips_login_and_3step_delete_with_dual_verification():
+    page = MockBrowserPage()
+    page.logged_in = True  # Existing cookies already authenticate!
+    page.feed_items = [
+        DiscoveredItem(
+            external_item_id="tw-1",
+            content_type=ContentType.POST,
+            source_url="https://x.com/alex/status/tw-1",
+            text_content="Contact alex@example.com",
+            author_handle="alex",
+        )
+    ]
+
+    def public_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url in page.deleted_urls:
+            return httpx.Response(404, text="Post unavailable")
+        return httpx.Response(200, text="Public tweet")
+
+    repo = InMemoryRepository()
+    encryptor = TokenEncryptor(Fernet.generate_key().decode("utf-8"))
+    cred_provider = CredentialProvider(repo=repo, encryptor=encryptor)
+    sess_mgr = SessionManager(repo=repo, page_factory=lambda _p: page)
+
+    user_id = uuid4()
+    valid_state = json.dumps(
+        {
+            "cookies": [
+                {"name": "auth_token", "value": "tok_test", "domain": ".x.com"},
+                {"name": "ct0", "value": "ct0_test", "domain": ".x.com"},
+            ],
+            "origins": [],
+        }
+    )
+    repo.upsert_session_vault(
+        user_id=user_id,
+        platform_slug=PlatformSlug.TWITTER,
+        encrypted_session_state=encryptor.encrypt(valid_state),
+    )
+
+    connector = BrowserSessionConnector(
+        selectors=TWITTER_SELECTORS,
+        credential_provider=cred_provider,
+        session_manager=sess_mgr,
+        public_transport=httpx.MockTransport(public_handler),
+        pause_func=_no_pause,
+    )
+
+    # Cookie check skips login entirely -> filled stays empty
+    items = await connector.discover_content(user_id=user_id)
+    assert len(items) == 1
+    assert page.filled == []
+
+    # Unconfirmed click fails rather than reporting deleted
+    page.skip_confirm_dialog = True
+    failed_del = await connector.delete_content(
+        user_id=user_id, external_item_id="tw-1", source_url="https://x.com/alex/status/tw-1"
+    )
+    assert failed_del.success is False
+
+    # Confirmed 3-step deletion succeeds, then dual-view verifies CONFIRMED_REMOVED
+    page.skip_confirm_dialog = False
+    ok_del = await connector.delete_content(
+        user_id=user_id, external_item_id="tw-1", source_url="https://x.com/alex/status/tw-1"
+    )
+    assert ok_del.success is True
+    verif = await connector.verify_item_removal(
+        external_item_id="tw-1",
+        source_url="https://x.com/alex/status/tw-1",
+        user_id=user_id,
+    )
+    assert verif.outcome == VerificationOutcome.CONFIRMED_REMOVED
+
+    # Logged-out page is NEVER read as "item not found" -> returns INCONCLUSIVE
+    page.logged_in = False
+    logged_out_verif = await connector.verify_item_removal(
+        external_item_id="tw-1",
+        source_url="https://x.com/alex/status/tw-1",
+        user_id=user_id,
+    )
+    assert logged_out_verif.outcome == VerificationOutcome.INCONCLUSIVE
+
+
+async def test_mid_run_challenge_aborts_batch_to_partially_completed():
+    page = MockBrowserPage()
+    page.logged_in = True
+    page.feed_items = [
+        DiscoveredItem(
+            external_item_id="tw-10",
+            content_type=ContentType.POST,
+            source_url="https://x.com/alex/status/tw-10",
+            text_content="First post",
+            author_handle="alex",
+        ),
+        DiscoveredItem(
+            external_item_id="tw-20",
+            content_type=ContentType.POST,
+            source_url="https://x.com/alex/status/tw-20",
+            text_content="Second post triggers OTP",
+            author_handle="alex",
+        ),
+    ]
+    page.challenge_on_item_url = "https://x.com/alex/status/tw-20"
+
+    repo = InMemoryRepository()
+    encryptor = TokenEncryptor(Fernet.generate_key().decode("utf-8"))
+    cred_provider = CredentialProvider(repo=repo, encryptor=encryptor)
+    sess_mgr = SessionManager(repo=repo, page_factory=lambda _p: page)
+    connector = BrowserSessionConnector(
+        selectors=TWITTER_SELECTORS,
+        credential_provider=cred_provider,
+        session_manager=sess_mgr,
+        public_transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+        pause_func=_no_pause,
+    )
+
+    registry = SocialConnectorRegistry()
+    registry.register(connector)
+    gateway = ToolGateway(repo=repo, connectors=registry)
+
+    user_id = uuid4()
+    repo.create_identity_profile(
+        user_id, IdentityProfileCreate(profile_label="Primary", known_usernames=["alex"])
+    )
+    valid_state = json.dumps(
+        {
+            "cookies": [
+                {"name": "auth_token", "value": "tok_test", "domain": ".x.com"},
+                {"name": "ct0", "value": "ct0_test", "domain": ".x.com"},
+            ],
+            "origins": [],
+        }
+    )
+    repo.upsert_session_vault(
+        user_id=user_id,
+        platform_slug=PlatformSlug.TWITTER,
+        encrypted_session_state=encryptor.encrypt(valid_state),
+    )
+    campaign = repo.create_campaign(
+        user_id,
+        CampaignCreate(
+            title="Partial Abort Test",
+            target_platforms=[PlatformSlug.TWITTER],
+            is_simulation=False,
+        ),
+        AgentFramework.GOOGLE_ADK,
+    )
+
+    toolset = SharedAgentToolSet(gateway=gateway, repo=repo)
+    disc, _ = await toolset.run_discovery_stage(
+        user_id=user_id,
+        campaign_id=campaign.id,
+        platforms=[PlatformSlug.TWITTER],
+        usernames=[],
+        profile_urls=[],
+    )
+    cls, _ = toolset.run_classification_stage(user_id=user_id, campaign_id=campaign.id, discovered=disc)
+    planned, _ = toolset.run_planning_stage(user_id=user_id, campaign_id=campaign.id, classified=cls)
+
+    repo.grant_consent(
+        user_id,
+        ConsentGrantRequest(
+            campaign_id=campaign.id,
+            action_type=ConsentActionType.CONTENT_REMOVAL,
+            footprint_ids=[UUID(d["footprint_id"]) for d in disc],
+        ),
+    )
+
+    executed, st_exec = await toolset.run_execution_stage(
+        user_id=user_id, campaign_id=campaign.id, planned=planned
+    )
+    assert st_exec.error_message == LifecycleStatus.NEEDS_USER_ACTION.value
+    assert len(executed) == 2
+
+    verifs, _ = await toolset.run_verification_stage(
+        user_id=user_id, campaign_id=campaign.id, executed=[executed[0]]
+    )
+    report = toolset.consolidate_report(
+        user_id=user_id,
+        campaign_id=campaign.id,
+        framework=AgentFramework.GOOGLE_ADK,
+        stage_results=[st_exec],
+        verifications=verifs,
+    )
+    assert report.status == LifecycleStatus.PARTIALLY_COMPLETED
+    sess = repo.get_browser_session(user_id, PlatformSlug.TWITTER)
+    assert sess is not None and sess.session_status == "needs_user"
+    assert sess.challenge_reason == "otp"
+    assert LoginOutcome.NEEDS_USER.value == "NEEDS_USER"
+
+
+async def test_blocked_account_halts_and_reports_honestly():
+    from backend.services.report_service import build_campaign_report
+
+    page = MockBrowserPage()
+    page.logged_in = True
+    page.feed_items = [
+        DiscoveredItem(
+            external_item_id="tw-blk-1",
+            content_type=ContentType.POST,
+            source_url="https://x.com/alex/status/tw-blk-1",
+            text_content="Blocked item",
+            author_handle="alex",
+        ),
+        DiscoveredItem(
+            external_item_id="tw-blk-2",
+            content_type=ContentType.POST,
+            source_url="https://x.com/alex/status/tw-blk-2",
+            text_content="Never reached",
+            author_handle="alex",
+        ),
+    ]
+    page.block_on_item_url = "https://x.com/alex/status/tw-blk-1"
+
+    repo = InMemoryRepository()
+    encryptor = TokenEncryptor(Fernet.generate_key().decode("utf-8"))
+    cred_provider = CredentialProvider(repo=repo, encryptor=encryptor)
+    sess_mgr = SessionManager(repo=repo, page_factory=lambda _p: page)
+    connector = BrowserSessionConnector(
+        selectors=TWITTER_SELECTORS,
+        credential_provider=cred_provider,
+        session_manager=sess_mgr,
+        public_transport=httpx.MockTransport(lambda _r: httpx.Response(200)),
+        pause_func=_no_pause,
+    )
+    registry = SocialConnectorRegistry()
+    registry.register(connector)
+    gateway = ToolGateway(repo=repo, connectors=registry)
+
+    user_id = uuid4()
+    repo.create_identity_profile(
+        user_id, IdentityProfileCreate(profile_label="Primary", known_usernames=["alex"])
+    )
+    repo.upsert_session_vault(
+        user_id=user_id,
+        platform_slug=PlatformSlug.TWITTER,
+        encrypted_session_state=encryptor.encrypt(
+            json.dumps(
+                {
+                    "cookies": [
+                        {"name": "auth_token", "value": "tok", "domain": ".x.com"},
+                        {"name": "ct0", "value": "ct0", "domain": ".x.com"},
+                    ],
+                    "origins": [],
+                }
+            )
+        ),
+    )
+    campaign = repo.create_campaign(
+        user_id,
+        CampaignCreate(
+            title="Block Honesty Test",
+            target_platforms=[PlatformSlug.TWITTER],
+            is_simulation=False,
+        ),
+        AgentFramework.GOOGLE_ADK,
+    )
+    toolset = SharedAgentToolSet(gateway=gateway, repo=repo)
+    disc, _ = await toolset.run_discovery_stage(
+        user_id=user_id,
+        campaign_id=campaign.id,
+        platforms=[PlatformSlug.TWITTER],
+        usernames=[],
+        profile_urls=[],
+    )
+    cls, _ = toolset.run_classification_stage(user_id=user_id, campaign_id=campaign.id, discovered=disc)
+    planned, _ = toolset.run_planning_stage(user_id=user_id, campaign_id=campaign.id, classified=cls)
+    repo.grant_consent(
+        user_id,
+        ConsentGrantRequest(
+            campaign_id=campaign.id,
+            action_type=ConsentActionType.CONTENT_REMOVAL,
+            footprint_ids=[UUID(d["footprint_id"]) for d in disc],
+        ),
+    )
+    executed, _ = await toolset.run_execution_stage(
+        user_id=user_id, campaign_id=campaign.id, planned=planned
+    )
+    assert len(executed) == 1  # Halted on first block; second item untouched
+
+    report = build_campaign_report(repo=repo, user_id=user_id, campaign_id=campaign.id)
+    assert report is not None
+    assert report["counts"]["confirmed_removed"] == 0
+    assert report["counts"]["blocked_platforms"] == 1
+    assert report["blocked_accounts"][0]["status"] == "BLOCKED"
+    assert report["blocked_accounts"][0]["cooldown_until"] is not None
+    assert "BLOCKED" in report["blocked_accounts"][0]["resume_note"]

@@ -1,0 +1,673 @@
+"""Unified BrowserSessionConnector replacing OAuth connectors across all platforms."""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import httpx
+
+from backend.integrations.base_connector import CapabilitySupport, ConnectorCapabilities
+from backend.integrations.social_media.base import (
+    DeletionAttemptResult,
+    DiscoveredItem,
+    SocialConnector,
+    VerificationProbeResult,
+)
+from backend.integrations.social_media.browser.selectors.base import PlatformSelectorConfig
+from backend.integrations.social_media.browser.session_manager import (
+    ProfileLockError,
+    SessionBlockedError,
+    SessionBudgetExceededError,
+    SessionManager,
+)
+from backend.schemas.domain import (
+    LoginOutcome,
+    LoginResult,
+    VerificationOutcome,
+)
+from backend.security.sanitization import sanitize_challenge_url
+from backend.security.vault import (
+    CredentialProvider,
+    VaultNotFoundError,
+    has_valid_session_cookie,
+    is_platform_connected,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class BrowserChallengeError(RuntimeError):
+    """Raised when a session hits NEEDS_USER or BLOCKED_BY_PLATFORM (never retried)."""
+
+    def __init__(
+        self,
+        outcome: LoginOutcome,
+        reason: str,
+        url: str | None = None,
+    ) -> None:
+        self.outcome = outcome
+        self.reason = reason
+        self.url = url
+        super().__init__(f"{outcome.value}: {reason}")
+
+
+class BrowserSessionConnector(SocialConnector):
+    """Unified authenticated browser-session connector driven by declarative selectors."""
+
+    def __init__(
+        self,
+        *,
+        selectors: PlatformSelectorConfig,
+        credential_provider: CredentialProvider,
+        session_manager: SessionManager,
+        public_transport: httpx.AsyncBaseTransport | None = None,
+        pause_func: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
+        self.selectors = selectors
+        self.platform_slug = selectors.platform_slug
+        self.slug = selectors.platform_slug.value
+        self.priority_order = selectors.priority_order
+        self._creds = credential_provider
+        self._sessions = session_manager
+        self._public_transport = public_transport
+        self._pause = pause_func or asyncio.sleep
+
+    def get_capabilities(self) -> ConnectorCapabilities:
+        return ConnectorCapabilities(
+            slug=self.slug,
+            display_name=self.selectors.display_name,
+            priority_order=self.priority_order,
+            access_mode="browser_session",
+            required_scopes=[],
+            deletion_scopes=[],
+            operations={
+                "profile_lookup": CapabilitySupport.SUPPORTED_API,
+                "own_post_discovery": CapabilitySupport.SUPPORTED_API,
+                "own_post_deletion": CapabilitySupport.SUPPORTED_API,
+                "account_deletion": CapabilitySupport.GUIDED_USER_ACTION,
+            },
+            notes=(
+                "Uses imported browser session state via CredentialProvider (no passwords, no OAuth), "
+                "3-step confirmed UI deletion, fixed rate-limit spacing, 40-action session cap, "
+                "and dual-view verification."
+            ),
+        )
+
+    async def _is_logged_in(self, page: Any) -> bool:
+        """Verify authenticated DOM indicator and reject any logged-out page."""
+        return bool(await page.has_selector(self.selectors.authenticated_indicator))
+
+    async def _is_logged_out(self, page: Any) -> bool:
+        for sel in self.selectors.logged_out_indicators:
+            if await page.has_selector(sel):
+                return True
+        cur_url = str(getattr(page, "url", "")).lower()
+        return any(m in cur_url for m in self.selectors.login_wall_url_markers)
+
+    async def classify_page_state(self, page: Any) -> LoginResult:
+        """Classify current page strictly into LOGGED_IN, NEEDS_USER, BLOCKED_BY_PLATFORM, or FAILED."""
+        if hasattr(page, "refresh_url"):
+            await page.refresh_url()
+        cur_url = sanitize_challenge_url(str(getattr(page, "url", "")))
+
+        for marker in self.selectors.block_indicators:
+            if await page.has_selector(marker):
+                return LoginResult(
+                    outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
+                    reason="Action blocked or rate limited by platform.",
+                    url=cur_url,
+                )
+
+        for sel, reason in self.selectors.challenge_indicators.items():
+            if await page.has_selector(sel):
+                return LoginResult(
+                    outcome=LoginOutcome.NEEDS_USER,
+                    reason=reason,
+                    url=cur_url,
+                )
+
+        for bad_sel in self.selectors.bad_credential_indicators:
+            if await page.has_selector(bad_sel):
+                return LoginResult(
+                    outcome=LoginOutcome.FAILED,
+                    reason="Invalid platform username or password.",
+                    url=cur_url,
+                )
+
+        cur_url_lower = cur_url.lower()
+        for url_marker in self.selectors.challenge_url_markers:
+            if url_marker in cur_url_lower:
+                reason = "checkpoint"
+                if "two_factor" in url_marker:
+                    reason = "totp"
+                elif "challenge" in url_marker:
+                    reason = "bot_verification"
+                return LoginResult(
+                    outcome=LoginOutcome.NEEDS_USER,
+                    reason=reason,
+                    url=cur_url,
+                )
+
+        if await self._is_logged_in(page):
+            return LoginResult(outcome=LoginOutcome.LOGGED_IN, url=cur_url)
+
+        return LoginResult(
+            outcome=LoginOutcome.FAILED,
+            reason="Login did not reach authenticated state.",
+            url=cur_url,
+        )
+
+    async def ensure_authenticated(self, user_id: UUID) -> tuple[Any, LoginResult]:
+        """Authenticate strictly from stored Vault session (persistent profile or storageState); never prompt login."""
+        try:
+            self._sessions.assert_not_blocked(user_id, self.platform_slug)
+        except SessionBlockedError as exc:
+            logger.info(
+                "ensure_authenticated platform=%s profile_path=none session_cookie_found=false outcome=BLOCKED_BY_PLATFORM reason=%s",
+                self.platform_slug.value,
+                exc,
+            )
+            return None, LoginResult(
+                outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
+                reason=str(exc),
+                url=None,
+            )
+
+        if not is_platform_connected(
+            self._creds._repo,
+            user_id,
+            self.platform_slug,
+            encryptor=self._creds._encryptor,
+        ):
+            self._sessions.wipe_expired_sessions(user_id, self.platform_slug)
+            reason = (
+                f"No active {self.selectors.display_name} session in Vault. "
+                f"Please reconnect {self.selectors.display_name} in the Platform Session Vault."
+            )
+            logger.info(
+                "ensure_authenticated platform=%s profile_path=none session_cookie_found=false outcome=FAILED reason=%s",
+                self.platform_slug.value,
+                "vault_session_missing",
+            )
+            return None, LoginResult(outcome=LoginOutcome.FAILED, reason=reason)
+
+        # Resolve stored session from credential_vault BEFORE touching browser context
+        try:
+            handle = self._creds.resolve_session_state(user_id, self.platform_slug)
+        except (VaultNotFoundError, ValueError) as exc:
+            logger.info(
+                "ensure_authenticated platform=%s profile_path=none session_cookie_found=false outcome=FAILED reason=%s",
+                self.platform_slug.value,
+                exc,
+            )
+            return None, LoginResult(
+                outcome=LoginOutcome.FAILED,
+                reason=(
+                    f"{exc} Please reconnect {self.selectors.display_name} "
+                    "in the Platform Session Vault."
+                ),
+            )
+
+        if handle.mode == "persistent_profile" and not handle.profile_path:
+            reason = (
+                f"Persistent profile path missing for {self.selectors.display_name}. "
+                f"Please reconnect {self.selectors.display_name} in the Platform Session Vault."
+            )
+            logger.info(
+                "ensure_authenticated platform=%s profile_path=missing session_cookie_found=false outcome=FAILED reason=%s",
+                self.platform_slug.value,
+                "persistent_profile_path_missing",
+            )
+            return None, LoginResult(outcome=LoginOutcome.FAILED, reason=reason)
+
+        target_profile_dir: Path | None = (
+            Path(handle.profile_path)
+            if handle.mode == "persistent_profile" and handle.profile_path
+            else None
+        )
+        profile_label = str(target_profile_dir or "ephemeral_storage_state")
+
+        try:
+            if target_profile_dir is not None:
+                # Launch or reuse this exact persistent profile directory (never create a fresh context)
+                page = self._sessions.open_or_reuse_page(
+                    user_id,
+                    self.platform_slug,
+                    profile_dir=target_profile_dir,
+                )
+            else:
+                existing_page = self._sessions.get_active_page(user_id, self.platform_slug)
+                if existing_page is not None:
+                    page = existing_page
+                else:
+                    page = self._sessions.open_or_reuse_page(user_id, self.platform_slug)
+                    await self._creds.hydrate_context(handle, page)
+            await page.goto(self.selectors.home_url)
+        except (ProfileLockError, RuntimeError, TimeoutError, OSError) as exc:
+            err_reason = f"Session launch failed ({str(exc) or type(exc).__name__})."
+            logger.info(
+                "ensure_authenticated platform=%s profile_path=%s session_cookie_found=false outcome=FAILED reason=%s",
+                self.platform_slug.value,
+                profile_label,
+                err_reason,
+            )
+            return None, LoginResult(outcome=LoginOutcome.FAILED, reason=err_reason)
+
+        cur_url = sanitize_challenge_url(str(getattr(page, "url", self.selectors.home_url)))
+        page_state = await self.classify_page_state(page)
+        if page_state.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
+            self._sessions.mark_blocked(
+                user_id,
+                self.platform_slug,
+                reason=page_state.reason or "blocked",
+                block_type="platform_block",
+            )
+            logger.info(
+                "ensure_authenticated platform=%s profile_path=%s session_cookie_found=unknown outcome=BLOCKED_BY_PLATFORM reason=%s",
+                self.platform_slug.value,
+                profile_label,
+                page_state.reason or "blocked",
+            )
+            return page, page_state
+        if page_state.outcome == LoginOutcome.NEEDS_USER:
+            self._sessions.mark_needs_user(
+                user_id,
+                self.platform_slug,
+                reason=page_state.reason or "challenge",
+                url=page_state.url or self.selectors.home_url,
+            )
+            logger.info(
+                "ensure_authenticated platform=%s profile_path=%s session_cookie_found=unknown outcome=NEEDS_USER reason=%s",
+                self.platform_slug.value,
+                profile_label,
+                page_state.reason or "challenge",
+            )
+            return page, page_state
+
+        # Primary authentication decision: inspect context session cookies directly
+        cookies: list[dict[str, Any]] = []
+        has_cookie_api = False
+        if hasattr(page, "get_context_cookies"):
+            cookies = await page.get_context_cookies()
+            has_cookie_api = True
+        elif getattr(page, "hydrated_cookies", None):
+            cookies = list(getattr(page, "hydrated_cookies", []))
+            has_cookie_api = True
+
+        if has_cookie_api:
+            cookie_found, cookie_reason = has_valid_session_cookie(
+                self.platform_slug, cookies
+            )
+            if not cookie_found:
+                self._sessions.close_live_page(user_id, self.platform_slug)
+                fail_msg = (
+                    f"reconnect_required ({cookie_reason}): {self.selectors.display_name} session is "
+                    f"not authenticated. Please reconnect {self.selectors.display_name} in the Platform Session Vault."
+                )
+                logger.info(
+                    "ensure_authenticated platform=%s profile_path=%s session_cookie_found=false outcome=FAILED reason=%s",
+                    self.platform_slug.value,
+                    profile_label,
+                    f"reconnect_required:{cookie_reason}",
+                )
+                return None, LoginResult(
+                    outcome=LoginOutcome.FAILED,
+                    reason=fail_msg,
+                    url=cur_url,
+                )
+
+            # Secondary confirmation: reject only if the platform explicitly redirected to a login wall
+            if await self._is_logged_out(page):
+                self._sessions.close_live_page(user_id, self.platform_slug)
+                fail_msg = (
+                    f"reconnect_required (logged_out_page): {self.selectors.display_name} redirected "
+                    f"to a login page despite stored cookie. Please reconnect {self.selectors.display_name} "
+                    "in the Platform Session Vault."
+                )
+                logger.info(
+                    "ensure_authenticated platform=%s profile_path=%s session_cookie_found=true outcome=FAILED reason=%s",
+                    self.platform_slug.value,
+                    profile_label,
+                    "reconnect_required:logged_out_page_redirect",
+                )
+                return None, LoginResult(
+                    outcome=LoginOutcome.FAILED,
+                    reason=fail_msg,
+                    url=cur_url,
+                )
+
+            self._sessions.mark_active(
+                user_id,
+                self.platform_slug,
+                expires_at=handle.expires_at,
+                profile_dir_name=handle.profile_path,
+            )
+            logger.info(
+                "ensure_authenticated platform=%s profile_path=%s session_cookie_found=true outcome=LOGGED_IN reason=%s",
+                self.platform_slug.value,
+                profile_label,
+                cookie_reason,
+            )
+            return page, LoginResult(
+                outcome=LoginOutcome.LOGGED_IN,
+                reason=cookie_reason,
+                url=cur_url,
+            )
+
+        # Fallback only for unit-test mock pages lacking cookie APIs
+        if page_state.outcome == LoginOutcome.LOGGED_IN:
+            self._sessions.mark_active(
+                user_id,
+                self.platform_slug,
+                expires_at=handle.expires_at,
+                profile_dir_name=handle.profile_path,
+            )
+            logger.info(
+                "ensure_authenticated platform=%s profile_path=%s session_cookie_found=true outcome=LOGGED_IN reason=%s",
+                self.platform_slug.value,
+                profile_label,
+                "mock_page_authenticated",
+            )
+            return page, LoginResult(
+                outcome=LoginOutcome.LOGGED_IN,
+                reason="mock_page_authenticated",
+                url=cur_url,
+            )
+
+        self._sessions.close_live_page(user_id, self.platform_slug)
+        fail_reason = (
+            f"reconnect_required: {self.selectors.display_name} session could not be verified. "
+            f"Please reconnect {self.selectors.display_name} in the Platform Session Vault."
+        )
+        logger.info(
+            "ensure_authenticated platform=%s profile_path=%s session_cookie_found=false outcome=FAILED reason=%s",
+            self.platform_slug.value,
+            profile_label,
+            f"reconnect_required:{page_state.reason or 'session_unauthenticated'}",
+        )
+        return None, LoginResult(
+            outcome=LoginOutcome.FAILED,
+            reason=fail_reason,
+            url=cur_url,
+        )
+
+    async def search_profile(
+        self,
+        *,
+        username: str | None = None,
+        profile_url: str | None = None,
+        user_id: UUID | None = None,
+    ) -> list[DiscoveredItem]:
+        if user_id is None:
+            return []
+        page, auth = await self.ensure_authenticated(user_id)
+        if auth.outcome == LoginOutcome.NEEDS_USER:
+            raise BrowserChallengeError(auth.outcome, auth.reason or "challenge", auth.url)
+        if auth.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
+            raise BrowserChallengeError(auth.outcome, auth.reason or "blocked", auth.url)
+        if auth.outcome != LoginOutcome.LOGGED_IN:
+            raise BrowserChallengeError(
+                LoginOutcome.FAILED,
+                auth.reason or "Authentication failed.",
+                auth.url,
+            )
+
+        if hasattr(page, "extract_profile_items"):
+            return await page.extract_profile_items(username=username, profile_url=profile_url)
+        return []
+
+    async def discover_content(
+        self,
+        *,
+        user_id: UUID,
+        max_items: int = 50,
+    ) -> list[DiscoveredItem]:
+        page, auth = await self.ensure_authenticated(user_id)
+        if auth.outcome == LoginOutcome.NEEDS_USER:
+            raise BrowserChallengeError(auth.outcome, auth.reason or "challenge", auth.url)
+        if auth.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
+            raise BrowserChallengeError(auth.outcome, auth.reason or "blocked", auth.url)
+        if auth.outcome != LoginOutcome.LOGGED_IN:
+            raise BrowserChallengeError(
+                LoginOutcome.FAILED,
+                auth.reason or "Authentication failed.",
+                auth.url,
+            )
+
+        if hasattr(page, "extract_feed_items"):
+            items = await page.extract_feed_items(max_items=max_items)
+            return [
+                item.model_copy(
+                    update={"metadata": {**item.metadata, "authenticated_session_owner": True}}
+                )
+                for item in items
+            ]
+        return []
+
+    async def delete_content(
+        self,
+        *,
+        user_id: UUID,
+        external_item_id: str,
+        source_url: str,
+    ) -> DeletionAttemptResult:
+        """Execute 3-step UI deletion: open item -> open menu -> Delete -> Confirm -> wait."""
+        page, auth = await self.ensure_authenticated(user_id)
+        if auth.outcome == LoginOutcome.NEEDS_USER:
+            return DeletionAttemptResult(
+                success=False,
+                requires_user_action=True,
+                challenge_reason=auth.reason,
+                challenge_url=auth.url,
+                login_outcome=LoginOutcome.NEEDS_USER,
+                error_code="needs_user_challenge",
+                status_note=f"Session requires user challenge ({auth.reason}); run halted.",
+            )
+        if auth.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
+            return DeletionAttemptResult(
+                success=False,
+                blocked_by_platform=True,
+                login_outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
+                error_code="blocked_by_platform",
+                status_note=auth.reason or "Blocked by platform; run halted.",
+            )
+        if auth.outcome != LoginOutcome.LOGGED_IN:
+            return DeletionAttemptResult(
+                success=False,
+                login_outcome=auth.outcome,
+                error_code="session_unauthenticated",
+                status_note=auth.reason or "Session authentication failed.",
+            )
+
+        try:
+            self._sessions.check_and_consume_action_budget(user_id, self.platform_slug)
+        except SessionBlockedError as exc:
+            return DeletionAttemptResult(
+                success=False,
+                blocked_by_platform=True,
+                login_outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
+                error_code="blocked_cooldown_active",
+                status_note=str(exc),
+            )
+        except (SessionBudgetExceededError, PermissionError) as exc:
+            return DeletionAttemptResult(
+                success=False,
+                blocked_by_platform=False,
+                error_code="budget_exceeded",
+                status_note=str(exc),
+            )
+
+        # Fixed documented client-side rate-limit interval (zero randomization, zero retries)
+        await self._pause(self.selectors.rate_limit_interval_seconds)
+
+        # Step 1: Open item's own page and verify still logged in
+        await page.goto(source_url)
+        mid_state = await self.classify_page_state(page)
+        if mid_state.outcome == LoginOutcome.NEEDS_USER:
+            self._sessions.mark_needs_user(
+                user_id,
+                self.platform_slug,
+                reason=mid_state.reason or "challenge",
+                url=mid_state.url or source_url,
+            )
+            return DeletionAttemptResult(
+                success=False,
+                requires_user_action=True,
+                challenge_reason=mid_state.reason,
+                challenge_url=mid_state.url,
+                login_outcome=LoginOutcome.NEEDS_USER,
+                error_code="mid_run_challenge",
+                status_note="Mid-run challenge triggered; batch aborted.",
+            )
+        if mid_state.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
+            self._sessions.mark_blocked(
+                user_id,
+                self.platform_slug,
+                reason=mid_state.reason or "blocked",
+                block_type="platform_block",
+            )
+            return DeletionAttemptResult(
+                success=False,
+                blocked_by_platform=True,
+                login_outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
+                error_code="blocked_by_platform",
+                status_note="Platform block detected mid-run; batch aborted.",
+            )
+
+        # Step 2: Open item menu & click Delete (single-shot; failed mutation recorded once and skipped)
+        if not await page.has_selector(self.selectors.menu_button):
+            return DeletionAttemptResult(
+                success=False,
+                error_code="menu_button_missing",
+                status_note="Post menu button not found; recorded once and skipped.",
+            )
+        await page.click(self.selectors.menu_button)
+
+        if not await page.has_selector(self.selectors.delete_menu_item):
+            return DeletionAttemptResult(
+                success=False,
+                error_code="delete_menu_item_missing",
+                status_note="Delete option not found in menu; recorded once and skipped.",
+            )
+        await page.click(self.selectors.delete_menu_item)
+
+        # Step 3: Click Confirm in confirmation dialog and wait for confirmation signal
+        if not await page.has_selector(self.selectors.confirm_delete_button):
+            return DeletionAttemptResult(
+                success=False,
+                error_code="confirm_button_missing",
+                status_note="Confirmation dialog missing; unconfirmed click treated as FAILED.",
+            )
+        await page.click(self.selectors.confirm_delete_button)
+
+        confirmed = await page.wait_for_selector(self.selectors.deletion_confirmed_indicator)
+        if not confirmed:
+            return DeletionAttemptResult(
+                success=False,
+                error_code="confirmation_signal_timeout",
+                status_note="Deletion confirmation signal not observed; treated as FAILED.",
+            )
+
+        return DeletionAttemptResult(
+            success=True,
+            external_request_id=external_item_id,
+            status_note="3-step UI deletion confirmed (pending dual-view verification).",
+        )
+
+    async def check_public_accessibility(self, source_url: str) -> dict[str, Any]:
+        """Re-fetch public URL without cookies; detect 404, unavailable text, or login wall."""
+        async with httpx.AsyncClient(
+            transport=self._public_transport, follow_redirects=True, timeout=10.0
+        ) as client:
+            try:
+                resp = await client.get(source_url)
+                final_url = str(resp.url).lower()
+                body_lower = resp.text.lower()
+                login_wall = any(m in final_url for m in self.selectors.login_wall_url_markers)
+                unavailable = any(m in body_lower for m in self.selectors.unavailable_markers)
+                return {
+                    "url": source_url,
+                    "http_status": resp.status_code,
+                    "login_wall": login_wall,
+                    "unavailable_text": unavailable,
+                    "accessible": resp.status_code == 200 and not login_wall and not unavailable,
+                }
+            except httpx.HTTPError as exc:
+                return {"url": source_url, "http_status": None, "accessible": None, "error": str(exc)}
+
+    async def verify_item_removal(
+        self,
+        *,
+        external_item_id: str | None,
+        source_url: str,
+        user_id: UUID | None = None,
+    ) -> VerificationProbeResult:
+        """Dual-view verification: authenticated view + public URL re-fetch.
+
+        - 404 alone -> PUBLICLY_INACCESSIBLE
+        - Login wall or unexpected redirect -> INCONCLUSIVE
+        - Logged-out authenticated page -> NEVER read as "item not found" (INCONCLUSIVE)
+        - CONFIRMED_REMOVED -> requires BOTH views to agree
+        """
+        public_probe = await self.check_public_accessibility(source_url)
+        pub_status = public_probe.get("http_status")
+        pub_login_wall = bool(public_probe.get("login_wall"))
+        pub_unavailable = bool(public_probe.get("unavailable_text"))
+
+        auth_absent: bool | None = None
+        if user_id is not None:
+            page = self._sessions.get_active_page(user_id, self.platform_slug)
+            if page is not None:
+                await page.goto(source_url)
+                if await self._is_logged_out(page) or not await self._is_logged_in(page):
+                    # Rule: A logged-out page is NEVER read as "item not found"
+                    return VerificationProbeResult(
+                        outcome=VerificationOutcome.INCONCLUSIVE,
+                        http_status=pub_status,
+                        api_confirmed_absent=None,
+                        notes="Authenticated view was logged out; cannot confirm removal.",
+                    )
+                auth_absent = not await page.has_selector(self.selectors.feed_item_selector)
+
+        if pub_login_wall:
+            return VerificationProbeResult(
+                outcome=VerificationOutcome.INCONCLUSIVE,
+                http_status=pub_status,
+                api_confirmed_absent=auth_absent,
+                notes="Public URL redirected to login wall; reported honestly as INCONCLUSIVE.",
+            )
+
+        if auth_absent is False or public_probe.get("accessible") is True:
+            return VerificationProbeResult(
+                outcome=VerificationOutcome.STILL_PUBLICLY_AVAILABLE,
+                http_status=pub_status,
+                api_confirmed_absent=auth_absent,
+                notes="Item still visible in authenticated or public view.",
+            )
+
+        pub_absent = pub_status in (404, 410) or pub_unavailable
+        if auth_absent is True and pub_absent:
+            return VerificationProbeResult(
+                outcome=VerificationOutcome.CONFIRMED_REMOVED,
+                http_status=pub_status,
+                api_confirmed_absent=True,
+                notes="Both authenticated view and public re-fetch agree item is removed.",
+            )
+
+        if pub_absent:
+            return VerificationProbeResult(
+                outcome=VerificationOutcome.PUBLICLY_INACCESSIBLE,
+                http_status=pub_status,
+                api_confirmed_absent=auth_absent,
+                notes="Public URL returned 404/unavailable without authenticated confirmation.",
+            )
+
+        return VerificationProbeResult(
+            outcome=VerificationOutcome.INCONCLUSIVE,
+            http_status=pub_status,
+            api_confirmed_absent=auth_absent,
+            notes="Verification signals incomplete.",
+        )

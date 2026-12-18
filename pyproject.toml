@@ -1,0 +1,50 @@
+[project]
+name = "terminator"
+version = "0.1.0"
+description = "Terminator - Autonomous Social Media Digital Footprint Discovery, Erasure and Privacy Management System"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "httpx>=0.27.2",
+    "cryptography>=43.0.0",
+    "pyjwt[crypto]>=2.9.0",
+    "supabase>=2.10.0",
+    "pgvector>=0.3.5",
+    "python-multipart>=0.0.12",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.7.0",
+]
+browser = [
+    "playwright>=1.48.0",
+]
+google_adk = [
+    "google-adk>=0.3.0",
+]
+azure_foundry = [
+    "azure-ai-projects>=1.0.0b5",
+    "azure-identity>=1.19.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["backend*", "agents*", "workers*", "knowledge_base*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+ignore = ["B008"]

@@ -1,0 +1,51 @@
+"""Declarative browser selector configuration schema for social media platforms."""
+
+from dataclasses import dataclass, field
+
+from backend.schemas.domain import PlatformSlug
+
+# Fixed client-side rate limit between destructive mutations (with MAX_DESTRUCTIVE_ACTIONS_PER_SESSION).
+# This is a rate limit, not a timing heuristic or human-mimicry delay.
+MUTATION_RATE_LIMIT_INTERVAL_SECONDS: float = 30.0
+
+
+@dataclass(frozen=True)
+class PlatformSelectorConfig:
+    platform_slug: PlatformSlug
+    display_name: str
+    priority_order: int
+    login_url: str
+    home_url: str
+    username_input: str
+    password_input: str
+    submit_button: str
+    authenticated_indicator: str
+    logged_out_indicators: tuple[str, ...]
+    challenge_indicators: dict[str, str]  # {selector_or_marker: reason}
+    block_indicators: tuple[str, ...]
+    bad_credential_indicators: tuple[str, ...]
+    challenge_code_input: str
+    challenge_submit_button: str
+    feed_item_selector: str
+    menu_button: str
+    delete_menu_item: str
+    confirm_delete_button: str
+    deletion_confirmed_indicator: str
+    unavailable_markers: tuple[str, ...] = field(
+        default=("post unavailable", "this post has been deleted", "sorry, this page isn't available", "page not found")
+    )
+    login_wall_url_markers: tuple[str, ...] = field(
+        default=("/login", "/i/flow/login", "/accounts/login", "/checkpoint")
+    )
+    challenge_url_markers: tuple[str, ...] = field(
+        default=(
+            "/challenge",
+            "/two_factor",
+            "/checkpoint",
+            "/suspended",
+            "login_challenge",
+            "account/access",
+        )
+    )
+    # Fixed client-side rate limit between destructive mutations; not a timing heuristic.
+    rate_limit_interval_seconds: float = MUTATION_RATE_LIMIT_INTERVAL_SECONDS
