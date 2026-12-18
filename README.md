@@ -1,41 +1,215 @@
 # Terminator – Autonomous Social Media Digital Footprint Discovery, Erasure and Privacy Management System
 
-Terminator helps users discover publicly accessible personal information across social media platforms, classify identity matches and sensitivity, plan and execute removals through an authenticated browser-session connector, and verify outcomes with dual-view evidence.
+Terminator helps users discover publicly accessible personal information across social media platforms, classify identity matches and sensitivity, plan and execute authorized removals through an isolated browser-session connector, and verify outcomes with dual-view evidence.
 
-It implements **one shared application** with **two swappable agent-framework adapters** and a side-by-side comparison view:
+It implements **one shared application** with **two swappable agent-framework adapters** sharing the exact same backend, database, guards, and tool gateway:
 - **Google ADK** (`AGENT_FRAMEWORK=google_adk`)
 - **Microsoft Azure AI Foundry** (`AGENT_FRAMEWORK=azure_foundry`)
 
-## Conversational Privacy Workflow & Modes
-- **Single-Screen Thread UI ([CampaignConversationPage](frontend/src/pages/CampaignConversationPage.tsx)):** One campaign thread with typed cards (`agent_question`, `user_answer`, `secure_entry_link`, `discovered_item_card`, `challenge_card`, `approval_card`, `progress_update`, `result`) streamed over SSE (`POST /api/v1/campaigns/{id}/messages` & `GET /api/v1/campaigns/{id}/events`), with Footprints, Verification Reports, and ADK-vs-Azure comparison in slide-over drawers.
-- **Strict Security Invariants:**
-  - Passwords are never entered, accepted, or stored anywhere. Live access uses user-exported browser session cookies (`storageState` JSON) via `SecureVaultModal` (`POST /api/v1/accounts/vault/{platform}/import-session`), encrypted with Fernet and hydrated into an isolated `0700` context.
-  - Deletions require clicking the button in `ApprovalCard` (`POST /api/v1/consents/approve-card` with a single-use `confirm_token` scoped to exact `footprint_ids`) and run single-shot with zero retries on failed mutations.
-  - Platform blocks transition the session to `BLOCKED` with an escalating cooldown (`24h` -> `72h` -> `7d`), halting remaining actions cleanly; `NEEDS_USER` challenges let the user resolve checkpoints directly in the live session.
-- **Execution Modes:** Simulation Sandbox Mode (`is_simulation=true`) is enabled by default for safe testing. Live mode is off by default and enabled per platform explicitly by the user.
-- **End-of-Run ADK vs Azure Comparison:** Click **ADK vs Azure & Logs** (or **Compare ADK vs Azure** on any result card) to inspect `GET /api/v1/campaigns/frameworks/compare`.
+---
 
-## Access Layer & Platform Priority
-All platforms use a unified **Browser-Session Connector** backed by an encrypted **Session Vault** (`storageState` cookies imported by the user, no passwords stored) and isolated `0700` `tmpfs` browser profiles (no OAuth, no platform tokens):
-1. **Twitter (X)** — Priority 1 (with canary)
-2. **Instagram** — Priority 2 (with canary)
-3. **Facebook** — Priority 3 (selector config + canary)
-4. **Reddit** — Priority 4 (selector config + canary)
+## Supported Platforms (Priority Order)
 
-## Documentation
-- [System Architecture](docs/architecture.md)
-- [Agent Workflow & State Machine](docs/agent_workflow.md)
-- [Supabase Database Design](docs/database_design.md)
-- [Project Folder Structure](docs/folder_structure.md)
-- [Security, Vault & Failure-Mode Guards](docs/security.md)
-- [Evaluation Plan & Build Order](docs/evaluation_plan.md)
-- [How to Run](HOW_TO_RUN.md)
+1. **Twitter (X)** — Priority 1
+2. **Instagram** — Priority 2
+3. **Facebook** — Priority 3
+4. **Reddit** — Priority 4
 
-## Quick Start
-See [HOW_TO_RUN.md](HOW_TO_RUN.md) for complete setup, Supabase migrations, running backend + frontend, and running tests/evaluation.
+---
 
-## Known Limitations
-- Automated browser access to these social platforms sits outside their terms of service.
-- Live mode is off by default and exists to demonstrate the capability end to end on the developer's own account only (via explicit per-platform session import).
-- The evaluated Google ADK vs. Azure AI Foundry comparison runs entirely in simulation against `SimulatedSocialConnector` without touching any live platform.
-- No evasion, stealth patches, randomized human-mimicry delays, or proxy rotation are implemented anywhere.
+## Repository Structure
+
+```text
+Terminator/
+├── frontend/          # React + TypeScript + Vite + Tailwind conversational privacy UI
+├── backend/           # FastAPI API, ToolGateway, Vault, SessionManager & Browser connectors
+├── agents/            # Shared contracts/prompts + google_adk & azure_foundry adapters
+├── knowledge_base/    # Platform privacy/removal policy docs & ingestion helpers
+├── workers/           # Discovery, request monitor (zero mutation retries) & verification workers
+├── supabase/          # PostgreSQL migrations (0001–0006), RLS policies, pgvector & seed.sql
+├── tests/             # Unit, integration, canary, security & ADK-vs-Foundry evaluation suites
+├── .env.example       # Environment template
+├── pyproject.toml     # Python dependencies and tooling configuration
+└── docker-compose.yml # Containerized deployment template
+```
+
+---
+
+## Prerequisites
+
+- **Python** `>= 3.11` (tested on Python 3.12)
+- **Node.js** `>= 18` and `npm`
+- **Google Chrome** installed locally (used by Live Browser persistent-profile sessions; falls back to Playwright Chromium if absent)
+- **Supabase project** (optional for full Supabase Auth + PostgreSQL + RLS persistence; local development also works with the in-memory repository when Supabase URL/key are left empty)
+
+---
+
+## 1. Installation & Setup
+
+### Backend (Python)
+
+From the repository root:
+
+```powershell
+# Windows PowerShell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev,browser]"
+```
+
+```bash
+# macOS / Linux
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev,browser]"
+```
+
+Optional framework SDK extras (install if running live LLM advisory calls with Google ADK or Azure AI Foundry):
+
+```bash
+pip install -e ".[google_adk,azure_foundry]"
+```
+
+Install Playwright browser binaries (used as fallback if Chrome is not installed):
+
+```bash
+playwright install chromium
+```
+
+### Frontend (React / Vite)
+
+```bash
+cd frontend
+npm install
+cd ..
+```
+
+---
+
+## 2. Environment Configuration
+
+Copy `.env.example` to `.env` in the repository root:
+
+```powershell
+# Windows PowerShell
+Copy-Item .env.example .env
+```
+
+```bash
+# macOS / Linux
+cp .env.example .env
+```
+
+Generate a valid Fernet key for `TOKEN_ENCRYPTION_KEY`:
+
+```bash
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Edit `.env` with your values:
+
+- **Required for session encryption & framework choice:**
+  - `TOKEN_ENCRYPTION_KEY` — 32-byte URL-safe base64 Fernet key generated above.
+  - `AGENT_FRAMEWORK` — `google_adk` or `azure_foundry`.
+  - `PERSISTENT_SESSION_FALLBACK_DAYS` — fallback TTL in days (default `30`, never 24h) if a platform session cookie lacks an `expires` timestamp.
+- **Supabase (leave blank to run local in-memory mode for quick testing):**
+  - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`
+- **Optional LLM keys (for live advisory answers; deterministic offline fallback works without them):**
+  - `GOOGLE_API_KEY` / `ADK_DEFAULT_MODEL`
+  - `AZURE_FOUNDRY_PROJECT_ENDPOINT` / `AZURE_FOUNDRY_MODEL_DEPLOYMENT`
+
+For the frontend, create `frontend/.env` with your API URL (and Supabase public anon vars if using Supabase Auth):
+
+```env
+VITE_API_BASE_URL=http://localhost:8000/api/v1
+VITE_SUPABASE_URL=https://your-project.supabase.co
+VITE_SUPABASE_ANON_KEY=your-supabase-anon-key
+```
+
+---
+
+## 3. Supabase Database Setup (If Using Supabase)
+
+Run the SQL migrations in your Supabase SQL Editor (or via Supabase CLI) in numeric order:
+
+1. `supabase/migrations/0001_initial_schema.sql`
+2. `supabase/migrations/0002_rls_policies.sql`
+3. `supabase/migrations/0003_pgvector_rag.sql`
+4. `supabase/migrations/0004_storage_buckets.sql`
+5. `supabase/migrations/0005_conversational_threads.sql`
+6. `supabase/migrations/0006_session_import_and_blocks.sql`
+7. `supabase/seed.sql`
+
+> Never expose `SUPABASE_SERVICE_ROLE_KEY` or `TOKEN_ENCRYPTION_KEY` to `frontend/.env`.
+
+---
+
+## 4. Running the Application Locally
+
+Start the **Backend** and **Frontend** in two separate terminals from the repository root:
+
+### Terminal 1 — FastAPI Backend
+
+```powershell
+# Windows PowerShell
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+```bash
+# macOS / Linux
+uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+Backend API & interactive Swagger docs will be available at: `http://localhost:8000/api/docs`
+
+### Terminal 2 — React Frontend
+
+```bash
+cd frontend
+npm run dev
+```
+
+Open **`http://localhost:5173`** in your browser.
+
+---
+
+## 5. How to Use Terminator
+
+### Simulation Sandbox Mode (Default, Safe Dry-Run)
+1. Keep **Simulation Sandbox Mode** checked in the left sidebar.
+2. Start a conversation or ask a question (e.g., `"How does Instagram deletion work?"`, `"Scan my Twitter @demo_user"`, or `"delete my instagram posts"`).
+3. Acknowledge the demo sandbox prompt if shown, review discovered demo footprints, and test **Approve Removal** and **ADK vs Azure & Logs** without touching any real social account.
+
+### Live Browser Mode (Developer's Own Account)
+1. Click **Platform Session Vault** (bottom-left of the sidebar), select a platform, accept consent, and click **Connect** to open Chrome on an isolated persistent profile directory (`%LOCALAPPDATA%/Terminator/profiles/<user_id>/<platform>` on Windows, `~/.local/share/Terminator/profiles/<user_id>/<platform>` elsewhere).
+   - Sign-in is verified strictly by the platform's session cookie (`sessionid` on Instagram, `auth_token` on X, `xs` on Facebook, `reddit_session` on Reddit).
+   - If a platform's anti-bot challenge blocks the Playwright-launched Chrome login window, you can either sign in once on that profile directory using normal Chrome or paste a Playwright `storageState` JSON in the **Advanced Fallback** drawer inside the Vault modal.
+2. Uncheck **Simulation Sandbox Mode** in the left rail and check your platform(s) under **Live Mode Opt-In (per platform)**.
+3. Ask Terminator to scan your posts (include your `@username` or profile URL for best profile discovery).
+4. Review discovered items and click **Approve Removal** on the **Explicit Deletion Consent Required** card to execute single-shot 3-step UI deletion with dual-view verification.
+
+---
+
+## 6. Running Tests & Checks
+
+```powershell
+# Python linter
+.\.venv\Scripts\ruff.exe check backend agents workers knowledge_base tests
+
+# Full backend + integration + ADK vs Foundry evaluation suite
+.\.venv\Scripts\python.exe -m pytest -v
+
+# Frontend TypeScript check + production build
+cd frontend
+npm run build
+```
+
+---
+
+## Security Design & Known Limitations
+
+- **Zero Passwords Stored:** Passwords and TOTP seeds are never requested, accepted, logged, or sent to any AI model.
+- **Explicit Consent Gate:** Chat messages cannot authorize deletions; removals require clicking the single-use `confirm_token` button scoped to exact `footprint_ids`.
+- **No Retries on Mutations & Block Cooldowns:** Failed deletions are recorded once and skipped (`0` mutation retries). Platform blocks halt remaining actions under an escalating cooldown (`24h` → `72h` → `7d`).
+- **Automated Access Limits:** Automated browser interaction may conflict with platform Terms of Service and trigger CAPTCHAs or checkpoints; live mode is off by default and intended only for testing on your own account. No CAPTCHA solving, stealth patches, randomized human-mimicry delays, or proxy rotation exist anywhere in this codebase.
+- **Framework Comparison Scope:** The evaluated Google ADK vs. Microsoft Azure AI Foundry benchmark runs deterministically in simulation without touching live platforms.
