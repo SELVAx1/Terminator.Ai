@@ -26,8 +26,8 @@ Terminator/
 ├── agents/            # Shared contracts/prompts + google_adk & azure_foundry adapters
 ├── knowledge_base/    # Platform privacy/removal policy docs & ingestion helpers
 ├── workers/           # Discovery, request monitor (zero mutation retries) & verification workers
-├── supabase/          # PostgreSQL migrations (0001–0006), RLS policies, pgvector & seed.sql
-├── tests/             # Unit, integration, canary, security & ADK-vs-Foundry evaluation suites
+├── supabase/          # PostgreSQL migrations (0001–0013), RLS policies, pgvector & seed.sql
+├── tests/             # Unit, integration, security, manual canary & trace-checked eval suites
 ├── .env.example       # Environment template
 ├── pyproject.toml     # Python dependencies and tooling configuration
 └── docker-compose.yml # Containerized deployment template
@@ -111,7 +111,9 @@ Edit `.env` with your values:
 - **Required for session encryption & framework choice:**
   - `TOKEN_ENCRYPTION_KEY` — 32-byte URL-safe base64 Fernet key generated above.
   - `AGENT_FRAMEWORK` — `google_adk` or `azure_foundry`.
+  - `MAX_IMPORTED_SESSION_DAYS` — upper cap in days for imported auth-cookie TTL (default `90`).
   - `PERSISTENT_SESSION_FALLBACK_DAYS` — fallback TTL in days (default `30`, never 24h) if a platform session cookie lacks an `expires` timestamp.
+  - `BROWSER_HEADLESS` — set `true` on servers without a desktop display; interactive browser connect returns `501` and exposes `interactive_browser_available: false` so clients use `storageState` import instead.
 - **Supabase (leave blank to run local in-memory mode for quick testing):**
   - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`
 - **Optional LLM keys (for live advisory answers; deterministic offline fallback works without them):**
@@ -138,7 +140,14 @@ Run the SQL migrations in your Supabase SQL Editor (or via Supabase CLI) in nume
 4. `supabase/migrations/0004_storage_buckets.sql`
 5. `supabase/migrations/0005_conversational_threads.sql`
 6. `supabase/migrations/0006_session_import_and_blocks.sql`
-7. `supabase/seed.sql`
+7. `supabase/migrations/0007_consent_approval_card_binding.sql`
+8. `supabase/migrations/0008_durable_live_sessions_and_rates.sql`
+9. `supabase/migrations/0009_durable_flow_state_and_events.sql`
+10. `supabase/migrations/0010_execution_jobs.sql`
+11. `supabase/migrations/0011_daily_action_counters.sql`
+12. `supabase/migrations/0012_backfill_campaign_live_platforms.sql`
+13. `supabase/migrations/0013_verification_results_upsert.sql`
+14. `supabase/seed.sql`
 
 > Never expose `SUPABASE_SERVICE_ROLE_KEY` or `TOKEN_ENCRYPTION_KEY` to `frontend/.env`.
 
@@ -184,9 +193,9 @@ Open **`http://localhost:5173`** in your browser.
 1. Click **Platform Session Vault** (bottom-left of the sidebar), select a platform, accept consent, and click **Connect** to open Chrome on an isolated persistent profile directory (`%LOCALAPPDATA%/Terminator/profiles/<user_id>/<platform>` on Windows, `~/.local/share/Terminator/profiles/<user_id>/<platform>` elsewhere).
    - Sign-in is verified strictly by the platform's session cookie (`sessionid` on Instagram, `auth_token` on X, `xs` on Facebook, `reddit_session` on Reddit).
    - If a platform's anti-bot challenge blocks the Playwright-launched Chrome login window, you can either sign in once on that profile directory using normal Chrome or paste a Playwright `storageState` JSON in the **Advanced Fallback** drawer inside the Vault modal.
-2. Uncheck **Simulation Sandbox Mode** in the left rail and check your platform(s) under **Live Mode Opt-In (per platform)**.
-3. Ask Terminator to scan your posts (include your `@username` or profile URL for best profile discovery).
-4. Review discovered items and click **Approve Removal** on the **Explicit Deletion Consent Required** card to execute single-shot 3-step UI deletion with dual-view verification.
+2. Uncheck **Simulation Sandbox Mode** in the left rail and check your platform(s) under **Live Mode Opt-In (per platform)**. Leaving `live_platforms` empty with simulation off enters an explicit `needs_setup` state rather than silently running demo discovery or arming all platforms.
+3. Ask Terminator to scan your posts (include your `@username` or profile URL for best profile discovery). How-to questions (e.g., `"how do I clean up my insta"`) answer with policy guidance and offer a quick-reply scan; scope changes (e.g., `"and twitter too"`) propose the switch and apply only after confirmation (`"yes"`).
+4. Review discovered items and click **Approve Removal** on the **Explicit Deletion Consent Required** card. Approval immediately returns `202` with a durable `job_id` (`GET /api/v1/consents/jobs/{job_id}`) and streams progress/results over header-authenticated SSE (`Authorization: Bearer <jwt>`).
 
 ---
 
@@ -194,22 +203,40 @@ Open **`http://localhost:5173`** in your browser.
 
 ```powershell
 # Python linter
-.\.venv\Scripts\ruff.exe check backend agents workers knowledge_base tests
+.\.venv\Scripts\ruff.exe check backend agents tests
 
-# Full backend + integration + evaluation suite
-.\.venv\Scripts\python.exe -m pytest -v
+# Full backend + integration + evaluation suite (canary skipped by default)
+.\.venv\Scripts\python.exe -m pytest -q
 
 # Frontend TypeScript check + production build
 cd frontend
 npm run build
 ```
 
+### Manual Weekly Live Canary (Never Run in CI)
+
+To verify platform selectors against a **dedicated throwaway account** by hand (never using CI secrets):
+
+```powershell
+$env:TERMINATOR_CANARY_ENABLED = "1"
+$env:TERMINATOR_CANARY_PLATFORM = "twitter"
+$env:TERMINATOR_CANARY_STORAGE_STATE_PATH = "C:\path\to\throwaway_storage_state.json"
+$env:TERMINATOR_CANARY_TARGET_URL = "https://x.com/<throwaway>/status/<id>"
+$env:TERMINATOR_CANARY_ITEM_ID = "<id>"
+.\.venv\Scripts\python.exe -m pytest tests/canary/test_live_canary.py -v
+```
+
+The canary is skipped by default and refuses to run whenever `CI` is set.
+
 ---
 
 ## Security Design & Known Limitations
 
-- **Zero Passwords Stored:** Passwords and TOTP seeds are never requested, accepted, logged, or sent to any AI model.
-- **Explicit Consent Gate:** Chat messages cannot authorize deletions; removals require clicking the single-use `confirm_token` button scoped to exact `footprint_ids`.
-- **No Retries on Mutations & Block Cooldowns:** Failed deletions are recorded once and skipped (`0` mutation retries). Platform blocks halt remaining actions under an escalating cooldown (`24h` → `72h` → `7d`).
+- **Zero Passwords Stored:** Passwords and TOTP seeds are never requested, accepted, logged, or sent to any AI model. Vault rows require a decryptable Fernet secret to report `connected` (a corrupt ciphertext reports `corrupt_ciphertext` separately from `not_connected`).
+- **Idle Cookie Encryption:** Persistent browser profile session files are Fernet-encrypted between sessions (atomic temp file + `fsync` + `os.replace` before removing plaintext) and deleted strictly on user disconnect, detected expiry, or fail-safe orphan sweep (>24h old). While Chrome is actively running, it writes its working profile to disk in plaintext.
+- **Canonical Ownership Guard:** Both classification and the deletion action layer compare the item's canonical author handle against the authenticated session handle. Mismatches score `0.15` (`REQUIRES_USER_REVIEW`), missing handles score `0.40`, and only exact matches (`CONFIRMED_MATCH` + `authenticated_handle_match`) can be deleted.
+- **Atomic Single-Use Consent & Async Jobs:** `POST /api/v1/consents` requires a server-issued, single-use, action-scoped `approval_card_id` consumed atomically via unique FK index. Duplicate footprints (`duplicate_of_id`) are skipped in both execution loops. Account deletion (`action_type="account_deletion"`) is disabled and returns `501` until implemented behind a flag with a throwaway-account test.
+- **Durable Runtime & Header-Only SSE:** Live sessions use heartbeat-based stale reclaim (`90s`), rate limits use row-per-call counters with `GREATEST` cooldowns, destructive budgets persist per account per day in `daily_action_counters` across reconnect/expiry, verification results upsert one row per `footprint_id` (keeping `attempts`, `last_verified_at`, and `verification_history`), and SSE rejects `?access_token=` query-string JWTs.
+- **Honest Outcomes & Loud Errors:** Failed deletions are recorded once and skipped (`0` mutation retries). Platform blocks halt remaining actions under an escalating cooldown (`24h` → `72h` → `7d`) that resets only after a clean post-cooldown run. Non-browser connectors return `UNVERIFIABLE` (never `LOGGED_IN`). Configured live LLM SDK errors raise `LLMAdvisoryError` instead of silently falling back to empty text. Verification distinguishes `CONFIRMED_REMOVED`, `PUBLICLY_INACCESSIBLE`, `VISIBILITY_CHANGED`, `STILL_PUBLICLY_AVAILABLE`, and `INCONCLUSIVE` using structural `404`/`410` + login-wall detection and single-session batch profile diffs.
 - **Automated Access Limits:** Automated browser interaction may conflict with platform Terms of Service and trigger CAPTCHAs or checkpoints; live mode is off by default and intended only for testing on your own account. No CAPTCHA solving, stealth patches, randomized human-mimicry delays, or proxy rotation exist anywhere in this codebase.
-- **Pipeline & Adapter Architecture:** The product runs **one shared deterministic pipeline** (`SharedAgentToolSet`) with two advisory provider adapters (`google_adk` and `azure_foundry`). In-app adapter summaries are explicitly marked `simulated: true` and are not independent SDK benchmarks. Separate SDK-native benchmark results belong in the project report (e.g., the standalone Dec 13 triage benchmark on `gemini-3.1-flash-lite`, 30 tickets × 2 sequential repeats on a free tier: p95 6.5s vs 10.1s, wall 162s vs 197s, cold start 723ms vs 424ms, 89.7% pass both sides, 84 vs 50 LOC — noting the T20/T23 escalation/tool-scoring caveat, T29 as a genuine miss, and that 30 sequential cases cannot resolve a ~4% gap).
+- **Pipeline, Evaluation & Adapter Architecture:** The product runs **one shared deterministic pipeline** (`SharedAgentToolSet`) with two advisory provider adapters (`google_adk` and `azure_foundry`). In-app adapter summaries are explicitly marked `simulated: true` and are not independent SDK benchmarks. Recorded evaluation traces are scored independently by `tests/evaluation/trace_checker.py` (ignoring simulator self-reports). Separate SDK-native benchmark results belong in the project report (e.g., the standalone Dec 13 triage benchmark on `gemini-3.1-flash-lite`, 30 tickets × 2 sequential repeats on a free tier: p95 6.5s vs 10.1s, wall 162s vs 197s, cold start 723ms vs 424ms, 89.7% pass both sides, 84 vs 50 LOC — noting the T20/T23 escalation/tool-scoring caveat, T29 as a genuine miss, and that 30 sequential cases cannot resolve a ~4% gap).
