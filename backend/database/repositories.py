@@ -643,6 +643,28 @@ class TerminatorRepository(ABC):
     def prune_flow_events(self, *, before: datetime) -> int:
         raise NotImplementedError
 
+    # Durable background execution jobs
+    @abstractmethod
+    def create_execution_job(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        consent_id: UUID,
+        footprint_ids: list[UUID],
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_execution_job(self, user_id: UUID, job_id: UUID) -> dict[str, Any] | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def update_execution_job(
+        self, user_id: UUID, job_id: UUID, updates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        raise NotImplementedError
+
 
 class InMemoryRepository(TerminatorRepository):
     """In-memory repository for offline tests and local development."""
@@ -671,6 +693,7 @@ class InMemoryRepository(TerminatorRepository):
         self.flow_states: dict[UUID, dict[str, Any]] = {}
         self.flow_events: list[dict[str, Any]] = []
         self._next_flow_event_id = 1
+        self.execution_jobs: dict[UUID, dict[str, Any]] = {}
         self._runtime_lock = Lock()
 
     def list_platforms(self) -> list[SocialPlatformRead]:
@@ -1725,6 +1748,54 @@ class InMemoryRepository(TerminatorRepository):
             removed = len(self.flow_events) - len(kept)
             self.flow_events = kept
             return removed
+
+    def create_execution_job(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        consent_id: UUID,
+        footprint_ids: list[UUID],
+    ) -> dict[str, Any]:
+        now = datetime.now(UTC)
+        job_id = uuid4()
+        rec: dict[str, Any] = {
+            "id": str(job_id),
+            "user_id": str(user_id),
+            "campaign_id": str(campaign_id),
+            "consent_id": str(consent_id),
+            "status": "queued",
+            "total_items": len(footprint_ids),
+            "processed_items": 0,
+            "attempt_count": 0,
+            "last_error": None,
+            "pause_reason": None,
+            "footprint_ids": [str(fid) for fid in footprint_ids],
+            "result_summary": None,
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+        }
+        with self._runtime_lock:
+            self.execution_jobs[job_id] = rec
+        return dict(rec)
+
+    def get_execution_job(self, user_id: UUID, job_id: UUID) -> dict[str, Any] | None:
+        with self._runtime_lock:
+            rec = self.execution_jobs.get(job_id)
+            if rec is None or rec["user_id"] != str(user_id):
+                return None
+            return dict(rec)
+
+    def update_execution_job(
+        self, user_id: UUID, job_id: UUID, updates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        with self._runtime_lock:
+            rec = self.execution_jobs.get(job_id)
+            if rec is None or rec["user_id"] != str(user_id):
+                return None
+            rec.update(updates)
+            rec["updated_at"] = datetime.now(UTC).isoformat()
+            return dict(rec)
 
 
 class SupabaseRepository(TerminatorRepository):
@@ -2965,3 +3036,52 @@ class SupabaseRepository(TerminatorRepository):
             .execute()
         )
         return len(resp.data or [])
+
+    def create_execution_job(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        consent_id: UUID,
+        footprint_ids: list[UUID],
+    ) -> dict[str, Any]:
+        resp = (
+            self._client.table("execution_jobs")
+            .insert(
+                {
+                    "user_id": str(user_id),
+                    "campaign_id": str(campaign_id),
+                    "consent_id": str(consent_id),
+                    "status": "queued",
+                    "total_items": len(footprint_ids),
+                    "processed_items": 0,
+                    "attempt_count": 0,
+                    "footprint_ids": [str(fid) for fid in footprint_ids],
+                }
+            )
+            .execute()
+        )
+        return dict(resp.data[0])
+
+    def get_execution_job(self, user_id: UUID, job_id: UUID) -> dict[str, Any] | None:
+        resp = (
+            self._client.table("execution_jobs")
+            .select("*")
+            .eq("id", str(job_id))
+            .eq("user_id", str(user_id))
+            .limit(1)
+            .execute()
+        )
+        return dict(resp.data[0]) if resp.data else None
+
+    def update_execution_job(
+        self, user_id: UUID, job_id: UUID, updates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        resp = (
+            self._client.table("execution_jobs")
+            .update({**updates, "updated_at": datetime.now(UTC).isoformat()})
+            .eq("id", str(job_id))
+            .eq("user_id", str(user_id))
+            .execute()
+        )
+        return dict(resp.data[0]) if resp.data else None

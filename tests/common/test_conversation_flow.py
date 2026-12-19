@@ -245,9 +245,27 @@ async def _noop_async() -> None:
     return None
 
 
+def _wait_for_job(client: TestClient, headers: dict[str, str], job_id: str) -> dict:
+    import time
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/v1/consents/jobs/{job_id}", headers=headers)
+        assert resp.status_code == 200
+        data = resp.json()
+        if data["status"] in ("completed", "paused", "failed"):
+            return data
+        time.sleep(0.05)
+    raise AssertionError(f"Execution job {job_id} did not finish within 5s")
+
+
 def test_conversational_thread_vault_approval_and_replay_protection(monkeypatch):
     app, secret, fake_page, _tmp = _setup_test_app(monkeypatch, framework="google_adk")
-    client = TestClient(app)
+    with TestClient(app) as client:
+        _run_conversational_thread_vault_approval(client, secret, fake_page)
+
+
+def _run_conversational_thread_vault_approval(client: TestClient, secret: str, fake_page):
 
     user_a = uuid4()
     user_b = uuid4()
@@ -364,7 +382,7 @@ def test_conversational_thread_vault_approval_and_replay_protection(monkeypatch)
     )
     assert tamper_resp.status_code == 403
 
-    # 7. Clicking ApprovalCard button executes 3-step deletion + dual-view verification + result card
+    # 7. Clicking ApprovalCard button enqueues async 3-step deletion + dual-view verification + result card
     approve_resp = client.post(
         "/api/v1/consents/approve-card",
         headers=headers_a,
@@ -374,8 +392,11 @@ def test_conversational_thread_vault_approval_and_replay_protection(monkeypatch)
             "footprint_ids": footprint_ids,
         },
     )
-    assert approve_resp.status_code == 200
-    body = approve_resp.json()
+    assert approve_resp.status_code == 202
+    job_id = approve_resp.json()["job_id"]
+    job_body = _wait_for_job(client, headers_a, job_id)
+    assert job_body["status"] == "completed"
+    body = job_body["result_summary"]
     assert body["executed_count"] == 1
     assert body["aborted"] is False
     result_card = body["result_message"]
@@ -473,7 +494,11 @@ def test_conversational_challenge_card_and_azure_foundry_parity(monkeypatch):
 
 def test_simulation_sandbox_conversational_flow_and_framework_comparison(monkeypatch):
     app, secret, _page, _tmp = _setup_test_app(monkeypatch, framework="google_adk")
-    client = TestClient(app)
+    with TestClient(app) as client:
+        _run_simulation_sandbox_conversational_flow(client, secret)
+
+
+def _run_simulation_sandbox_conversational_flow(client: TestClient, secret: str):
 
     user_id = uuid4()
     headers = _make_auth_header(user_id, secret)
@@ -557,8 +582,10 @@ def test_simulation_sandbox_conversational_flow_and_framework_comparison(monkeyp
             "footprint_ids": [i["footprint_id"] for i in approval2["items"]],
         },
     )
-    assert approve_resp.status_code == 200
-    res_card = approve_resp.json()["result_message"]
+    assert approve_resp.status_code == 202
+    job_body = _wait_for_job(client, headers, approve_resp.json()["job_id"])
+    assert job_body["status"] == "completed"
+    res_card = job_body["result_summary"]["result_message"]
     assert res_card["payload"]["counts"]["confirmed_removals"] >= 1
     assert res_card["payload"]["framework_execution"]["active_framework"] == "google_adk"
     assert res_card["payload"]["framework_execution"]["stages_recorded"] >= 5
@@ -590,6 +617,7 @@ def test_supabase_migrations_idempotent_and_consistent():
         "0007_consent_approval_card_binding.sql",
         "0008_durable_live_sessions_and_rates.sql",
         "0009_durable_flow_state_and_events.sql",
+        "0010_execution_jobs.sql",
     ]
     sql_0001 = (mig_dir / "0001_initial_schema.sql").read_text(encoding="utf-8")
     sql_0002 = (mig_dir / "0002_rls_policies.sql").read_text(encoding="utf-8")

@@ -172,14 +172,30 @@ export const api = {
     }
   ) =>
     request<{
+      job_id: string;
+      status: string;
       consent_id: string;
-      executed_count: number;
-      aborted: boolean;
+      total_items: number;
       result_message?: CampaignMessage | null;
     }>("/consents/approve-card", token, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  getExecutionJob: (token: string, jobId: string) =>
+    request<{
+      id: string;
+      status: string;
+      total_items: number;
+      processed_items: number;
+      attempt_count: number;
+      last_error?: string | null;
+      pause_reason?: string | null;
+      result_summary?: {
+        executed_count?: number;
+        aborted?: boolean;
+        result_message?: CampaignMessage | null;
+      } | null;
+    }>(`/consents/jobs/${jobId}`, token),
   subscribeCampaignEvents: (
     token: string,
     campaignId: string,
