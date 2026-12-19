@@ -3,6 +3,7 @@
 import inspect
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -266,8 +267,131 @@ class _ConnectFlow:
 class ConnectSessionService:
     """Manages interactive guided Chrome persistent-profile login without passwords or DevTools."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        reaper_interval_seconds: float = 300.0,
+        terminal_retention: timedelta = timedelta(hours=24),
+    ) -> None:
         self._flows: dict[UUID, _ConnectFlow] = {}
+        self._reaper_interval = reaper_interval_seconds
+        self._terminal_retention = terminal_retention
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
+
+    def start_reaper(self, repo: TerminatorRepository) -> None:
+        """Schedule startup + periodic reaping of expired and old terminal flow_state rows."""
+        self.reap_flows(repo=repo)
+        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+            return
+        self._reaper_stop.clear()
+
+        def _loop() -> None:
+            while not self._reaper_stop.wait(self._reaper_interval):
+                try:
+                    self.reap_flows(repo=repo)
+                except Exception as exc:  # noqa: BLE001 - keep reaper thread alive
+                    logger.warning("flow_state reaper failed (%s: %s).", type(exc).__name__, exc)
+
+        self._reaper_thread = threading.Thread(target=_loop, daemon=True, name="flow-state-reaper")
+        self._reaper_thread.start()
+
+    def stop_reaper(self) -> None:
+        self._reaper_stop.set()
+        if self._reaper_thread is not None:
+            self._reaper_thread.join(timeout=2.0)
+            self._reaper_thread = None
+
+    def reap_flows(
+        self,
+        *,
+        repo: TerminatorRepository,
+        now: datetime | None = None,
+        terminal_retention: timedelta | None = None,
+    ) -> int:
+        return int(
+            repo.reap_flow_states(
+                now=now or datetime.now(UTC),
+                terminal_retention=terminal_retention or self._terminal_retention,
+            )
+        )
+
+    def _persist_flow(self, repo: TerminatorRepository | None, flow: _ConnectFlow) -> None:
+        if repo is None:
+            return
+        try:
+            repo.upsert_flow_state(
+                flow_id=flow.flow_id,
+                user_id=flow.user_id,
+                platform_slug=flow.platform,
+                login_url=flow.login_url,
+                profile_dir=str(flow.profile_dir or ""),
+                consent_text_version=flow.consent_text_version,
+                campaign_id=flow.campaign_id,
+                status=flow.status,
+                detail=flow.detail,
+                expires_at=flow.expires_at,
+                account_label=flow.account_label,
+                session_expires_at=flow.session_expires_at,
+                expiry_source=flow.expiry_source,
+                vault_status_json=(
+                    flow.vault_status.model_dump(mode="json")
+                    if flow.vault_status is not None
+                    else None
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - do not crash live connect flow on transient write error
+            logger.warning("Failed to persist flow_state (%s: %s).", type(exc).__name__, exc)
+
+    def recover_or_fail_orphaned_flow(
+        self,
+        *,
+        user_id: UUID,
+        platform: PlatformSlug,
+        flow_id: UUID,
+        repo: TerminatorRepository,
+    ) -> ConnectSessionStatusResponse | None:
+        """If a persisted flow has no in-memory browser after restart, mark it failed immediately."""
+        rec = repo.get_flow_state(user_id, flow_id)
+        if rec is None or rec["platform_slug"] != platform:
+            return None
+        status_val: ConnectSessionStatus = rec["status"]
+        detail = str(rec.get("detail") or "")
+        if status_val in ("awaiting_login", "challenge_detected"):
+            status_val = "failed"
+            detail = (
+                "The login session browser closed because the server restarted. "
+                "Please reconnect the platform to start a fresh login window."
+            )
+            repo.upsert_flow_state(
+                flow_id=flow_id,
+                user_id=user_id,
+                platform_slug=platform,
+                login_url=rec["login_url"],
+                profile_dir=rec.get("profile_dir", ""),
+                consent_text_version=rec.get("consent_text_version", "2026-12-session-v1"),
+                campaign_id=rec.get("campaign_id"),
+                status=status_val,
+                detail=detail,
+                expires_at=rec["expires_at"],
+            )
+        vault_status = (
+            VaultAccountStatusRead(**rec["vault_status_json"])
+            if rec.get("vault_status_json")
+            else None
+        )
+        return ConnectSessionStatusResponse(
+            flow_id=flow_id,
+            platform=platform,
+            status=status_val,
+            login_url=rec["login_url"],
+            expires_at=rec["expires_at"],
+            detail=detail,
+            account_label=rec.get("account_label"),
+            session_expires_at=rec.get("session_expires_at"),
+            expiry_source=rec.get("expiry_source"),
+            vault_status=vault_status,
+        )
 
     async def start_flow(
         self,
@@ -426,6 +550,7 @@ class ConnectSessionService:
             lock=lock,
             detail=detail_msg,
         )
+        self._persist_flow(getattr(session_manager, "_repo", None), self._flows[flow_id])
         return ConnectSessionStartResponse(
             flow_id=flow_id,
             platform=platform,
@@ -468,6 +593,14 @@ class ConnectSessionService:
     ) -> ConnectSessionStatusResponse:
         flow = self._flows.get(flow_id)
         if flow is None or flow.user_id != user_id or flow.platform != platform:
+            recovered = self.recover_or_fail_orphaned_flow(
+                user_id=user_id,
+                platform=platform,
+                flow_id=flow_id,
+                repo=repo,
+            )
+            if recovered is not None:
+                return recovered
             raise LookupError("Connect-session flow not found.")
 
         if flow.status in ("completed", "failed", "expired"):
@@ -702,6 +835,7 @@ class ConnectSessionService:
             f"{selectors.display_name} persistent profile connected and saved to Vault "
             f"(expiry_source={expiry_source})."
         )
+        self._persist_flow(repo, flow)
         return self._to_response(flow)
 
     async def cancel_flow(
@@ -729,4 +863,5 @@ class ConnectSessionService:
         if flow.status in ("awaiting_login", "challenge_detected"):
             flow.status = "failed"
             flow.detail = "Cancelled by user. Nothing stored."
+        self._persist_flow(getattr(session_manager, "_repo", None), flow)
         return {"flow_id": str(flow_id), "platform": platform.value, "status": "cancelled"}

@@ -589,6 +589,7 @@ def test_supabase_migrations_idempotent_and_consistent():
         "0006_session_import_and_blocks.sql",
         "0007_consent_approval_card_binding.sql",
         "0008_durable_live_sessions_and_rates.sql",
+        "0009_durable_flow_state_and_events.sql",
     ]
     sql_0001 = (mig_dir / "0001_initial_schema.sql").read_text(encoding="utf-8")
     sql_0002 = (mig_dir / "0002_rls_policies.sql").read_text(encoding="utf-8")

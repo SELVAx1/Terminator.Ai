@@ -150,11 +150,12 @@ async def stream_campaign_events(
     campaign_id: UUID,
     request: Request,
     access_token: str | None = Query(default=None),
+    since_id: int = Query(default=0, ge=0),
     repo: TerminatorRepository = Depends(get_repository),
     bus: CampaignEventBus = Depends(get_event_bus),
     settings: Settings = Depends(get_settings),
 ):
-    """Server-Sent Events stream for live progress_update, challenge_card, approval_card & result."""
+    """Server-Sent Events stream with subscribe-then-replay cursor deduplication."""
     auth_header = request.headers.get("Authorization", "")
     raw_jwt = auth_header[7:] if auth_header.lower().startswith("bearer ") else access_token
     if not raw_jwt:
@@ -165,17 +166,27 @@ async def stream_campaign_events(
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found.")
 
-    queue = bus.subscribe(user.user_id, campaign_id)
+    last_header = request.headers.get("Last-Event-ID", "").strip()
+    after_id = int(last_header) if last_header.isdigit() else since_id
+    queue, replayed, high_water = bus.subscribe_and_replay(
+        user_id=user.user_id,
+        campaign_id=campaign_id,
+        after_id=after_id,
+    )
 
     async def event_generator():
         try:
             yield f"event: connected\ndata: {json.dumps({'campaign_id': str(campaign_id)})}\n\n"
+            for item in replayed:
+                yield f"id: {item['id']}\nevent: {item['event']}\ndata: {json.dumps(item['data'])}\n\n"
             while True:
                 if await request.is_disconnected():
                     break
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    yield f"event: {item['event']}\ndata: {json.dumps(item['data'])}\n\n"
+                    if int(item.get("id", 0)) <= high_water:
+                        continue
+                    yield f"id: {item['id']}\nevent: {item['event']}\ndata: {json.dumps(item['data'])}\n\n"
                 except TimeoutError:
                     yield ": keepalive\n\n"
         finally:

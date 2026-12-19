@@ -583,6 +583,66 @@ class TerminatorRepository(ABC):
     ) -> datetime:
         raise NotImplementedError
 
+    # Durable connect-session flow_state & cursor-replayable flow_events
+    @abstractmethod
+    def upsert_flow_state(
+        self,
+        *,
+        flow_id: UUID,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        login_url: str,
+        profile_dir: str,
+        consent_text_version: str,
+        campaign_id: UUID | None,
+        status: str,
+        detail: str,
+        expires_at: datetime,
+        account_label: str | None = None,
+        session_expires_at: datetime | None = None,
+        expiry_source: str | None = None,
+        vault_status_json: dict[str, Any] | None = None,
+        updated_at: datetime | None = None,
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_flow_state(self, user_id: UUID, flow_id: UUID) -> dict[str, Any] | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def reap_flow_states(
+        self, *, now: datetime, terminal_retention: timedelta
+    ) -> int:
+        raise NotImplementedError
+
+    @abstractmethod
+    def append_flow_event(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        event_type: str,
+        payload: dict[str, Any],
+        created_at: datetime | None = None,
+    ) -> int:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_flow_events_since(
+        self,
+        user_id: UUID,
+        campaign_id: UUID,
+        *,
+        after_id: int = 0,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def prune_flow_events(self, *, before: datetime) -> int:
+        raise NotImplementedError
+
 
 class InMemoryRepository(TerminatorRepository):
     """In-memory repository for offline tests and local development."""
@@ -608,6 +668,9 @@ class InMemoryRepository(TerminatorRepository):
         self.live_sessions: dict[tuple[UUID, PlatformSlug], dict[str, Any]] = {}
         self.rate_limit_calls: list[dict[str, Any]] = []
         self.rate_limit_cooldowns: dict[tuple[str, str], datetime] = {}
+        self.flow_states: dict[UUID, dict[str, Any]] = {}
+        self.flow_events: list[dict[str, Any]] = []
+        self._next_flow_event_id = 1
         self._runtime_lock = Lock()
 
     def list_platforms(self) -> list[SocialPlatformRead]:
@@ -1548,6 +1611,120 @@ class InMemoryRepository(TerminatorRepository):
             effective = max(existing, cooldown_until) if existing else cooldown_until
             self.rate_limit_cooldowns[key] = effective
             return effective
+
+    def upsert_flow_state(
+        self,
+        *,
+        flow_id: UUID,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        login_url: str,
+        profile_dir: str,
+        consent_text_version: str,
+        campaign_id: UUID | None,
+        status: str,
+        detail: str,
+        expires_at: datetime,
+        account_label: str | None = None,
+        session_expires_at: datetime | None = None,
+        expiry_source: str | None = None,
+        vault_status_json: dict[str, Any] | None = None,
+        updated_at: datetime | None = None,
+    ) -> None:
+        with self._runtime_lock:
+            self.flow_states[flow_id] = {
+                "flow_id": flow_id,
+                "user_id": user_id,
+                "platform_slug": platform_slug,
+                "login_url": login_url,
+                "profile_dir": profile_dir,
+                "consent_text_version": consent_text_version,
+                "campaign_id": campaign_id,
+                "status": status,
+                "detail": detail,
+                "account_label": account_label,
+                "session_expires_at": session_expires_at,
+                "expiry_source": expiry_source,
+                "vault_status_json": vault_status_json,
+                "expires_at": expires_at,
+                "updated_at": updated_at or datetime.now(UTC),
+            }
+
+    def get_flow_state(self, user_id: UUID, flow_id: UUID) -> dict[str, Any] | None:
+        with self._runtime_lock:
+            rec = self.flow_states.get(flow_id)
+            if rec is None or rec["user_id"] != user_id:
+                return None
+            return dict(rec)
+
+    def reap_flow_states(
+        self, *, now: datetime, terminal_retention: timedelta
+    ) -> int:
+        changed = 0
+        cutoff = now - terminal_retention
+        with self._runtime_lock:
+            to_delete: list[UUID] = []
+            for fid, rec in self.flow_states.items():
+                if rec["status"] in ("awaiting_login", "challenge_detected") and rec["expires_at"] <= now:
+                    rec["status"] = "expired"
+                    rec["detail"] = "Flow expired before login completed."
+                    rec["updated_at"] = now
+                    changed += 1
+                elif rec["status"] in ("completed", "failed", "expired") and rec["updated_at"] <= cutoff:
+                    to_delete.append(fid)
+            for fid in to_delete:
+                self.flow_states.pop(fid, None)
+                changed += 1
+        return changed
+
+    def append_flow_event(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        event_type: str,
+        payload: dict[str, Any],
+        created_at: datetime | None = None,
+    ) -> int:
+        with self._runtime_lock:
+            eid = self._next_flow_event_id
+            self._next_flow_event_id += 1
+            self.flow_events.append(
+                {
+                    "id": eid,
+                    "user_id": user_id,
+                    "campaign_id": campaign_id,
+                    "event_type": event_type,
+                    "payload": dict(payload),
+                    "created_at": created_at or datetime.now(UTC),
+                }
+            )
+            return eid
+
+    def list_flow_events_since(
+        self,
+        user_id: UUID,
+        campaign_id: UUID,
+        *,
+        after_id: int = 0,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        with self._runtime_lock:
+            rows = [
+                dict(r)
+                for r in self.flow_events
+                if r["user_id"] == user_id
+                and r["campaign_id"] == campaign_id
+                and int(r["id"]) > after_id
+            ]
+        return rows[: max(1, min(limit, 500))]
+
+    def prune_flow_events(self, *, before: datetime) -> int:
+        with self._runtime_lock:
+            kept = [r for r in self.flow_events if r["created_at"] >= before]
+            removed = len(self.flow_events) - len(kept)
+            self.flow_events = kept
+            return removed
 
 
 class SupabaseRepository(TerminatorRepository):
@@ -2651,3 +2828,140 @@ class SupabaseRepository(TerminatorRepository):
         if isinstance(val, list):
             val = val[0] if val else cooldown_until.isoformat()
         return datetime.fromisoformat(str(val))
+
+    def upsert_flow_state(
+        self,
+        *,
+        flow_id: UUID,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        login_url: str,
+        profile_dir: str,
+        consent_text_version: str,
+        campaign_id: UUID | None,
+        status: str,
+        detail: str,
+        expires_at: datetime,
+        account_label: str | None = None,
+        session_expires_at: datetime | None = None,
+        expiry_source: str | None = None,
+        vault_status_json: dict[str, Any] | None = None,
+        updated_at: datetime | None = None,
+    ) -> None:
+        self._client.table("flow_state").upsert(
+            {
+                "flow_id": str(flow_id),
+                "user_id": str(user_id),
+                "platform_slug": platform_slug.value,
+                "login_url": login_url,
+                "profile_dir": profile_dir,
+                "consent_text_version": consent_text_version,
+                "campaign_id": str(campaign_id) if campaign_id else None,
+                "status": status,
+                "detail": detail,
+                "account_label": account_label,
+                "session_expires_at": session_expires_at.isoformat() if session_expires_at else None,
+                "expiry_source": expiry_source,
+                "vault_status_json": vault_status_json,
+                "expires_at": expires_at.isoformat(),
+                "updated_at": (updated_at or datetime.now(UTC)).isoformat(),
+            },
+            on_conflict="flow_id",
+        ).execute()
+
+    def get_flow_state(self, user_id: UUID, flow_id: UUID) -> dict[str, Any] | None:
+        resp = (
+            self._client.table("flow_state")
+            .select("*")
+            .eq("flow_id", str(flow_id))
+            .eq("user_id", str(user_id))
+            .limit(1)
+            .execute()
+        )
+        if not resp.data:
+            return None
+        row = dict(resp.data[0])
+        row["flow_id"] = UUID(str(row["flow_id"]))
+        row["user_id"] = UUID(str(row["user_id"]))
+        row["platform_slug"] = PlatformSlug(row["platform_slug"])
+        row["expires_at"] = datetime.fromisoformat(str(row["expires_at"]))
+        row["updated_at"] = datetime.fromisoformat(str(row["updated_at"]))
+        if row.get("session_expires_at"):
+            row["session_expires_at"] = datetime.fromisoformat(str(row["session_expires_at"]))
+        return row
+
+    def reap_flow_states(
+        self, *, now: datetime, terminal_retention: timedelta
+    ) -> int:
+        cutoff = (now - terminal_retention).isoformat()
+        exp_resp = (
+            self._client.table("flow_state")
+            .update(
+                {
+                    "status": "expired",
+                    "detail": "Flow expired before login completed.",
+                    "updated_at": now.isoformat(),
+                }
+            )
+            .in_("status", ["awaiting_login", "challenge_detected"])
+            .lte("expires_at", now.isoformat())
+            .execute()
+        )
+        del_resp = (
+            self._client.table("flow_state")
+            .delete()
+            .in_("status", ["completed", "failed", "expired"])
+            .lte("updated_at", cutoff)
+            .execute()
+        )
+        return len(exp_resp.data or []) + len(del_resp.data or [])
+
+    def append_flow_event(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        event_type: str,
+        payload: dict[str, Any],
+        created_at: datetime | None = None,
+    ) -> int:
+        body: dict[str, Any] = {
+            "user_id": str(user_id),
+            "campaign_id": str(campaign_id),
+            "event_type": event_type,
+            "payload": payload,
+        }
+        if created_at is not None:
+            body["created_at"] = created_at.isoformat()
+        resp = self._client.table("flow_events").insert(body).execute()
+        return int(resp.data[0]["id"])
+
+    def list_flow_events_since(
+        self,
+        user_id: UUID,
+        campaign_id: UUID,
+        *,
+        after_id: int = 0,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        capped = max(1, min(limit, 500))
+        resp = (
+            self._client.table("flow_events")
+            .select("*")
+            .eq("user_id", str(user_id))
+            .eq("campaign_id", str(campaign_id))
+            .gt("id", after_id)
+            .order("id")
+            .limit(capped)
+            .execute()
+        )
+        return list(resp.data or [])
+
+    def prune_flow_events(self, *, before: datetime) -> int:
+        resp = (
+            self._client.table("flow_events")
+            .delete()
+            .lt("created_at", before.isoformat())
+            .execute()
+        )
+        return len(resp.data or [])

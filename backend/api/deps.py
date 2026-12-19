@@ -184,13 +184,37 @@ def get_tool_gateway(
 
 
 @lru_cache
-def get_event_bus() -> CampaignEventBus:
+def _cached_event_bus() -> CampaignEventBus:
     return CampaignEventBus()
 
 
+def get_event_bus(
+    repo: TerminatorRepository = Depends(get_repository),
+) -> CampaignEventBus:
+    bus = _cached_event_bus()
+    bus._repo = repo
+    return bus
+
+
+get_event_bus.cache_clear = _cached_event_bus.cache_clear  # type: ignore[attr-defined]
+
+
 @lru_cache
-def get_connect_session_service() -> ConnectSessionService:
+def _cached_connect_session_service() -> ConnectSessionService:
     return ConnectSessionService()
+
+
+def get_connect_session_service(
+    repo: TerminatorRepository = Depends(get_repository),
+    settings: Settings = Depends(get_settings),
+) -> ConnectSessionService:
+    svc = _cached_connect_session_service()
+    if isinstance(settings, Settings) and isinstance(repo, TerminatorRepository) and settings.app_env != "test":
+        svc.start_reaper(repo)
+    return svc
+
+
+get_connect_session_service.cache_clear = _cached_connect_session_service.cache_clear  # type: ignore[attr-defined]
 
 
 def get_conversation_service(
