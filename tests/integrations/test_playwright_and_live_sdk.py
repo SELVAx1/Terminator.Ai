@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
 from cryptography.fernet import Fernet
 
 from agents.shared.orchestration.llm_adapter import run_live_advisory
@@ -288,16 +289,17 @@ async def test_live_sdk_advisory_adapters_and_fallback():
         async def generate(self, **_kwargs):
             raise APIError(code=429, response_json={"error": {"message": "quota"}})
 
-    fallback_on_api_err = await run_live_advisory(
-        framework=AgentFramework.GOOGLE_ADK,
-        model_name="gemini-2.5-pro",
-        system_instruction="Orchestrator",
-        prompt="hi",
-        settings=Settings(app_env="development", google_api_key="AIzaFakeTestKey"),
-        client_override=_FailingADKClient(),
-    )
-    assert fallback_on_api_err.used_live_sdk is False
-    assert fallback_on_api_err.sdk_name == "deterministic_fallback"
+    from agents.shared.orchestration.llm_adapter import LLMAdvisoryError
+
+    with pytest.raises(LLMAdvisoryError):
+        await run_live_advisory(
+            framework=AgentFramework.GOOGLE_ADK,
+            model_name="gemini-2.5-pro",
+            system_instruction="Orchestrator",
+            prompt="hi",
+            settings=Settings(app_env="development", google_api_key="AIzaFakeTestKey"),
+            client_override=_FailingADKClient(),
+        )
 
     # Safe fallback in test mode without keys
     offline_res = await run_live_advisory(

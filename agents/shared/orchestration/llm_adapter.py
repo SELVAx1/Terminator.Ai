@@ -42,6 +42,16 @@ _SDK_CALL_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
+class LLMAdvisoryError(RuntimeError):
+    """Raised when a configured live LLM SDK call fails instead of silently falling back."""
+
+    def __init__(self, *, framework: AgentFramework, error_type: str, detail: str) -> None:
+        self.framework = framework
+        self.error_type = error_type
+        self.detail = detail
+        super().__init__(f"Live {framework.value} SDK error ({error_type}): {detail}")
+
+
 @dataclass(frozen=True)
 class LLMAdvisoryResult:
     text: str
@@ -196,11 +206,16 @@ async def run_live_advisory(
                 timeout=timeout_seconds,
             )
     except _SDK_CALL_ERRORS as exc:
-        logger.warning(
-            "Live %s advisory fell back to deterministic mode (%s).",
+        logger.error(
+            "Live %s advisory failed (%s): %s",
             framework.value,
             type(exc).__name__,
+            exc,
         )
-        return LLMAdvisoryResult(text="", used_live_sdk=False, sdk_name="deterministic_fallback")
+        raise LLMAdvisoryError(
+            framework=framework,
+            error_type=type(exc).__name__,
+            detail=str(exc),
+        ) from exc
 
     return LLMAdvisoryResult(text="", used_live_sdk=False, sdk_name="deterministic")
