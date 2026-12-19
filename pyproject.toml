@@ -41,6 +41,9 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
+markers = [
+    "canary: manual weekly throwaway-account live canary (never run in CI)",
+]
 
 [tool.ruff]
 line-length = 100
