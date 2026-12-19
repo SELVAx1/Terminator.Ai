@@ -13,7 +13,6 @@ from backend.schemas.domain import (
     AgentFramework,
     CampaignCreate,
     ConsentActionType,
-    ConsentGrantRequest,
     ContentType,
     IdentityProfileCreate,
     LifecycleStatus,
@@ -76,13 +75,23 @@ async def test_google_adk_runner_executes_six_agents_and_verifies_removal():
 
     fps = repo.list_footprints(user_id, campaign_id=campaign.id)
     assert len(fps) == 1
-    repo.grant_consent(
-        user_id,
-        ConsentGrantRequest(
-            campaign_id=campaign.id,
-            action_type=ConsentActionType.CONTENT_REMOVAL,
-            footprint_ids=[fps[0].id],
-        ),
+    from datetime import UTC, datetime, timedelta
+
+    fp_ids = [fps[0].id]
+    card_id = repo.create_approval_token(
+        user_id=user_id,
+        campaign_id=campaign.id,
+        raw_token=f"adk-{uuid4().hex}",
+        footprint_ids=fp_ids,
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+        action_type=ConsentActionType.CONTENT_REMOVAL.value,
+    )
+    repo.consume_approval_and_grant_consent(
+        user_id=user_id,
+        campaign_id=campaign.id,
+        action_type=ConsentActionType.CONTENT_REMOVAL,
+        requested_footprint_ids=fp_ids,
+        approval_card_id=card_id,
     )
     res2 = await runner.run(str(user_id), str(campaign.id), "Execute authorized removal")
     assert res2.status == LifecycleStatus.VERIFIED

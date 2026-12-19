@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -11,6 +12,7 @@ from backend.schemas.domain import (
     CampaignCreate,
     CampaignMessageRead,
     CampaignRead,
+    ConsentActionType,
     ConsentGrantRequest,
     ConsentRead,
     ContentType,
@@ -485,7 +487,31 @@ class TerminatorRepository(ABC):
         raw_token: str,
         footprint_ids: list[UUID],
         expires_at: datetime,
-    ) -> None:
+        action_type: str = "content_removal",
+    ) -> UUID:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_approval_token(
+        self,
+        user_id: UUID,
+        approval_card_id: UUID,
+    ) -> dict[str, Any] | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def consume_approval_and_grant_consent(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        action_type: ConsentActionType,
+        requested_footprint_ids: list[UUID],
+        approval_card_id: UUID | None = None,
+        raw_token: str | None = None,
+        consent_text_version: str = "2026-12-v1",
+        expires_in_hours: int = 24,
+    ) -> ConsentRead | None:
         raise NotImplementedError
 
     @abstractmethod
@@ -496,7 +522,8 @@ class TerminatorRepository(ABC):
         campaign_id: UUID,
         raw_token: str,
         requested_footprint_ids: list[UUID],
-    ) -> bool:
+        action_type: str = "content_removal",
+    ) -> UUID | None:
         raise NotImplementedError
 
 
@@ -519,6 +546,8 @@ class InMemoryRepository(TerminatorRepository):
         self.audit_logs: list[dict[str, Any]] = []
         self.campaign_messages: list[CampaignMessageRead] = []
         self.approval_tokens: dict[str, dict[str, Any]] = {}
+        self.approval_tokens_by_id: dict[UUID, dict[str, Any]] = {}
+        self._approval_lock = Lock()
 
     def list_platforms(self) -> list[SocialPlatformRead]:
         return sorted(self.platforms, key=lambda p: p.priority_order)
@@ -950,6 +979,7 @@ class InMemoryRepository(TerminatorRepository):
             user_id=user_id,
             campaign_id=payload.campaign_id,
             vault_id=payload.vault_id,
+            approval_card_id=payload.approval_card_id,
             action_type=payload.action_type,
             target_scope={"footprint_ids": [str(fid) for fid in payload.footprint_ids]},
             consent_text_version=payload.consent_text_version,
@@ -1219,15 +1249,105 @@ class InMemoryRepository(TerminatorRepository):
         raw_token: str,
         footprint_ids: list[UUID],
         expires_at: datetime,
-    ) -> None:
+        action_type: str = "content_removal",
+    ) -> UUID:
+        token_id = uuid4()
         token_hash = sha256_text(raw_token)
-        self.approval_tokens[token_hash] = {
+        rec = {
+            "id": token_id,
             "user_id": user_id,
             "campaign_id": campaign_id,
+            "action_type": action_type,
             "footprint_ids": {str(fid) for fid in footprint_ids},
             "expires_at": expires_at,
+            "consumed_at": None,
             "used_at": None,
         }
+        with self._approval_lock:
+            self.approval_tokens[token_hash] = rec
+            self.approval_tokens_by_id[token_id] = rec
+        return token_id
+
+    def get_approval_token(
+        self,
+        user_id: UUID,
+        approval_card_id: UUID,
+    ) -> dict[str, Any] | None:
+        rec = self.approval_tokens_by_id.get(approval_card_id)
+        if rec is None or rec["user_id"] != user_id:
+            return None
+        return dict(rec)
+
+    def consume_approval_and_grant_consent(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        action_type: ConsentActionType,
+        requested_footprint_ids: list[UUID],
+        approval_card_id: UUID | None = None,
+        raw_token: str | None = None,
+        consent_text_version: str = "2026-12-v1",
+        expires_in_hours: int = 24,
+    ) -> ConsentRead | None:
+        req_set = {str(fid) for fid in requested_footprint_ids}
+        if not req_set or (approval_card_id is None and raw_token is None):
+            return None
+
+        with self._approval_lock:
+            rec: dict[str, Any] | None = None
+            if approval_card_id is not None:
+                rec = self.approval_tokens_by_id.get(approval_card_id)
+                if rec is not None and raw_token is not None:
+                    by_hash = self.approval_tokens.get(sha256_text(raw_token))
+                    if by_hash is not rec:
+                        return None
+            elif raw_token is not None:
+                rec = self.approval_tokens.get(sha256_text(raw_token))
+
+            if rec is None:
+                return None
+
+            now = datetime.now(UTC)
+            if (
+                rec["user_id"] != user_id
+                or rec["campaign_id"] != campaign_id
+                or rec.get("action_type", "content_removal") != action_type.value
+                or rec.get("consumed_at") is not None
+                or rec.get("used_at") is not None
+                or rec["expires_at"] <= now
+                or rec["footprint_ids"] != req_set
+            ):
+                return None
+
+            # Enforce unique(approval_card_id) constraint atomically before committing consume
+            token_id = rec["id"]
+            if any(c.approval_card_id == token_id for c in self.consents.values()):
+                return None
+
+            rec["consumed_at"] = now
+            rec["used_at"] = now
+            try:
+                consent = ConsentRead(
+                    id=uuid4(),
+                    user_id=user_id,
+                    campaign_id=campaign_id,
+                    vault_id=None,
+                    approval_card_id=token_id,
+                    action_type=action_type,
+                    target_scope={"footprint_ids": sorted(req_set)},
+                    consent_text_version=consent_text_version,
+                    confirmation_phrase_verified=False,
+                    granted_at=now,
+                    expires_at=now + timedelta(hours=expires_in_hours),
+                    revoked_at=None,
+                )
+                self.consents[consent.id] = consent
+                return consent
+            except Exception:
+                rec["consumed_at"] = None
+                rec["used_at"] = None
+                raise
 
     def consume_approval_token(
         self,
@@ -1236,24 +1356,30 @@ class InMemoryRepository(TerminatorRepository):
         campaign_id: UUID,
         raw_token: str,
         requested_footprint_ids: list[UUID],
-    ) -> bool:
+        action_type: str = "content_removal",
+    ) -> UUID | None:
         token_hash = sha256_text(raw_token)
-        rec = self.approval_tokens.get(token_hash)
-        if rec is None:
-            return False
-        now = datetime.now(UTC)
-        if (
-            rec["user_id"] != user_id
-            or rec["campaign_id"] != campaign_id
-            or rec["used_at"] is not None
-            or rec["expires_at"] <= now
-        ):
-            return False
         req_set = {str(fid) for fid in requested_footprint_ids}
-        if not req_set or not req_set.issubset(rec["footprint_ids"]):
-            return False
-        rec["used_at"] = now
-        return True
+        if not req_set:
+            return None
+        with self._approval_lock:
+            rec = self.approval_tokens.get(token_hash)
+            if rec is None:
+                return None
+            now = datetime.now(UTC)
+            if (
+                rec["user_id"] != user_id
+                or rec["campaign_id"] != campaign_id
+                or rec.get("action_type", "content_removal") != action_type
+                or rec.get("consumed_at") is not None
+                or rec.get("used_at") is not None
+                or rec["expires_at"] <= now
+                or rec["footprint_ids"] != req_set
+            ):
+                return None
+            rec["consumed_at"] = now
+            rec["used_at"] = now
+            return rec["id"]
 
 
 class SupabaseRepository(TerminatorRepository):
@@ -2112,16 +2238,77 @@ class SupabaseRepository(TerminatorRepository):
         raw_token: str,
         footprint_ids: list[UUID],
         expires_at: datetime,
-    ) -> None:
-        self._client.table("approval_tokens").insert(
+        action_type: str = "content_removal",
+    ) -> UUID:
+        resp = (
+            self._client.table("approval_tokens")
+            .insert(
+                {
+                    "user_id": str(user_id),
+                    "campaign_id": str(campaign_id),
+                    "confirm_token_hash": sha256_text(raw_token),
+                    "footprint_ids": [str(fid) for fid in footprint_ids],
+                    "action_type": action_type,
+                    "expires_at": expires_at.isoformat(),
+                }
+            )
+            .execute()
+        )
+        return UUID(str(resp.data[0]["id"]))
+
+    def get_approval_token(
+        self,
+        user_id: UUID,
+        approval_card_id: UUID,
+    ) -> dict[str, Any] | None:
+        resp = (
+            self._client.table("approval_tokens")
+            .select("*")
+            .eq("id", str(approval_card_id))
+            .eq("user_id", str(user_id))
+            .limit(1)
+            .execute()
+        )
+        if not resp.data:
+            return None
+        row = dict(resp.data[0])
+        row["footprint_ids"] = {str(fid) for fid in (row.get("footprint_ids") or [])}
+        return row
+
+    def consume_approval_and_grant_consent(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        action_type: ConsentActionType,
+        requested_footprint_ids: list[UUID],
+        approval_card_id: UUID | None = None,
+        raw_token: str | None = None,
+        consent_text_version: str = "2026-12-v1",
+        expires_in_hours: int = 24,
+    ) -> ConsentRead | None:
+        if not requested_footprint_ids or (approval_card_id is None and raw_token is None):
+            return None
+        expires_at = datetime.now(UTC) + timedelta(hours=expires_in_hours)
+        resp = self._client.rpc(
+            "consume_approval_and_grant_consent",
             {
-                "user_id": str(user_id),
-                "campaign_id": str(campaign_id),
-                "confirm_token_hash": sha256_text(raw_token),
-                "footprint_ids": [str(fid) for fid in footprint_ids],
-                "expires_at": expires_at.isoformat(),
-            }
+                "p_user_id": str(user_id),
+                "p_campaign_id": str(campaign_id),
+                "p_action_type": action_type.value,
+                "p_footprint_ids": [str(fid) for fid in requested_footprint_ids],
+                "p_approval_card_id": str(approval_card_id) if approval_card_id else None,
+                "p_confirm_token_hash": sha256_text(raw_token) if raw_token else None,
+                "p_consent_text_version": consent_text_version,
+                "p_expires_at": expires_at.isoformat(),
+            },
         ).execute()
+        data = resp.data
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if not data or not isinstance(data, dict) or not data.get("id"):
+            return None
+        return ConsentRead(**data)
 
     def consume_approval_token(
         self,
@@ -2130,28 +2317,32 @@ class SupabaseRepository(TerminatorRepository):
         campaign_id: UUID,
         raw_token: str,
         requested_footprint_ids: list[UUID],
-    ) -> bool:
+        action_type: str = "content_removal",
+    ) -> UUID | None:
+        req_set = {str(fid) for fid in requested_footprint_ids}
+        if not req_set:
+            return None
         token_hash = sha256_text(raw_token)
+        now = datetime.now(UTC)
         resp = (
             self._client.table("approval_tokens")
-            .select("*")
+            .update({"consumed_at": now.isoformat(), "used_at": now.isoformat()})
             .eq("confirm_token_hash", token_hash)
             .eq("user_id", str(user_id))
             .eq("campaign_id", str(campaign_id))
-            .limit(1)
+            .eq("action_type", action_type)
+            .is_("consumed_at", "null")
+            .is_("used_at", "null")
+            .gt("expires_at", now.isoformat())
             .execute()
         )
         if not resp.data:
-            return False
+            return None
         rec = resp.data[0]
-        now = datetime.now(UTC)
-        if rec.get("used_at") is not None or datetime.fromisoformat(rec["expires_at"]) <= now:
-            return False
         allowed = {str(fid) for fid in (rec.get("footprint_ids") or [])}
-        req_set = {str(fid) for fid in requested_footprint_ids}
-        if not req_set or not req_set.issubset(allowed):
-            return False
-        self._client.table("approval_tokens").update(
-            {"used_at": now.isoformat()}
-        ).eq("id", rec["id"]).execute()
-        return True
+        if allowed != req_set:
+            self._client.table("approval_tokens").update(
+                {"consumed_at": None, "used_at": None}
+            ).eq("id", rec["id"]).execute()
+            return None
+        return UUID(str(rec["id"]))

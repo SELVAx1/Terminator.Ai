@@ -57,6 +57,54 @@ async def grant_consent(
         if campaign is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found.")
 
+    if payload.action_type == ConsentActionType.CONTENT_REMOVAL:
+        if payload.campaign_id is None or payload.approval_card_id is None:
+            audit.log_user_action(
+                user_id=user.user_id,
+                action="consent.grant",
+                resource_type="approval_token",
+                resource_id=payload.campaign_id or user.user_id,
+                decision="denied",
+                reason="content_removal consent requires a server-issued approval_card_id.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="content_removal consent requires a valid server-issued approval_card_id.",
+            )
+        consent = repo.consume_approval_and_grant_consent(
+            user_id=user.user_id,
+            campaign_id=payload.campaign_id,
+            action_type=payload.action_type,
+            requested_footprint_ids=payload.footprint_ids,
+            approval_card_id=payload.approval_card_id,
+            consent_text_version=payload.consent_text_version,
+            expires_in_hours=payload.expires_in_hours,
+        )
+        if consent is None:
+            audit.log_user_action(
+                user_id=user.user_id,
+                action="consent.grant",
+                resource_type="approval_token",
+                resource_id=payload.approval_card_id,
+                decision="denied",
+                reason="Invalid, expired, reused, action-mismatched, or footprint-mismatched approval_card_id.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid, expired, already-used, or mismatched approval_card_id.",
+            )
+        audit.log_user_action(
+            user_id=user.user_id,
+            action="consent.grant",
+            resource_type="consent",
+            resource_id=consent.id,
+            metadata={
+                "action_type": consent.action_type.value,
+                "approval_card_id": str(consent.approval_card_id),
+            },
+        )
+        return consent
+
     platform_slug = None
     if payload.action_type == ConsentActionType.ACCOUNT_DELETION:
         if payload.vault_id is None:
@@ -105,13 +153,15 @@ async def approve_card_and_execute(
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found.")
 
-    valid_token = repo.consume_approval_token(
+    consent = repo.consume_approval_and_grant_consent(
         user_id=user.user_id,
         campaign_id=payload.campaign_id,
-        raw_token=payload.confirm_token,
+        action_type=ConsentActionType.CONTENT_REMOVAL,
         requested_footprint_ids=payload.footprint_ids,
+        raw_token=payload.confirm_token,
+        consent_text_version=payload.consent_text_version,
     )
-    if not valid_token:
+    if consent is None:
         audit.log_user_action(
             user_id=user.user_id,
             action="consent.approve_card",
@@ -124,16 +174,6 @@ async def approve_card_and_execute(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid, expired, or already-used approval confirmation token.",
         )
-
-    consent = repo.grant_consent(
-        user.user_id,
-        ConsentGrantRequest(
-            campaign_id=payload.campaign_id,
-            action_type=ConsentActionType.CONTENT_REMOVAL,
-            footprint_ids=payload.footprint_ids,
-            consent_text_version=payload.consent_text_version,
-        ),
-    )
     audit.log_user_action(
         user_id=user.user_id,
         action="consent.approve_card",

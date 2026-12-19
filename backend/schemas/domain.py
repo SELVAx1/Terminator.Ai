@@ -279,6 +279,7 @@ class ConsentGrantRequest(BaseModel):
     vault_id: UUID | None = None
     action_type: ConsentActionType
     footprint_ids: list[UUID] = Field(default_factory=list)
+    approval_card_id: UUID | None = None
     consent_text_version: str = "2026-12-v1"
     confirmation_phrase: str | None = None
     expires_in_hours: int = Field(default=24, ge=1, le=720)
@@ -289,6 +290,7 @@ class ConsentRead(BaseModel):
     user_id: UUID
     campaign_id: UUID | None = None
     vault_id: UUID | None = None
+    approval_card_id: UUID | None = None
     action_type: ConsentActionType
     target_scope: dict[str, Any]
     consent_text_version: str

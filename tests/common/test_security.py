@@ -94,10 +94,12 @@ def test_consent_guard_blocks_false_positive_and_cross_tenant():
     user_b = uuid4()
     campaign_id = uuid4()
     fp_false = _make_footprint(user_a, campaign_id, MatchClassification.FALSE_POSITIVE)
+    token_id = uuid4()
     consent = ConsentRead(
         id=uuid4(),
         user_id=user_a,
         campaign_id=campaign_id,
+        approval_card_id=token_id,
         action_type=ConsentActionType.CONTENT_REMOVAL,
         target_scope={"footprint_ids": [str(fp_false.id)]},
         consent_text_version="v1",
@@ -113,12 +115,21 @@ def test_consent_guard_blocks_false_positive_and_cross_tenant():
 
     fp_ok = _make_footprint(user_a, campaign_id, MatchClassification.CONFIRMED_MATCH)
     consent_ok = consent.model_copy(update={"target_scope": {"footprint_ids": [str(fp_ok.id)]}})
+    tok_ok = {
+        "id": token_id,
+        "user_id": user_a,
+        "campaign_id": campaign_id,
+        "action_type": ConsentActionType.CONTENT_REMOVAL.value,
+        "footprint_ids": {str(fp_ok.id)},
+        "consumed_at": datetime.now(UTC),
+    }
     validate_content_removal_authorization(
         user_id=user_a,
         campaign_id=campaign_id,
         footprint=fp_ok,
         consent=consent_ok,
         identity_signals=["authenticated_handle_match"],
+        approval_token=tok_ok,
     )
 
     with pytest.raises(ConsentViolationError):
@@ -128,6 +139,7 @@ def test_consent_guard_blocks_false_positive_and_cross_tenant():
             footprint=fp_ok,
             consent=consent_ok,
             identity_signals=["authenticated_handle_match"],
+            approval_token=tok_ok,
         )
 
 

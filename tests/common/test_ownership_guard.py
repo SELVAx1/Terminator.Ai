@@ -373,10 +373,12 @@ def test_action_layer_guard_requires_confirmed_handle_match():
     campaign_id = uuid4()
     platform_id = uuid4()
     fp_confirmed = _make_footprint(user_id, campaign_id, platform_id, MatchClassification.CONFIRMED_MATCH)
+    card_id = uuid4()
     consent = ConsentRead(
         id=uuid4(),
         user_id=user_id,
         campaign_id=campaign_id,
+        approval_card_id=card_id,
         action_type=ConsentActionType.CONTENT_REMOVAL,
         target_scope={
             "footprint_ids": [str(fp_confirmed.id)],
@@ -387,6 +389,14 @@ def test_action_layer_guard_requires_confirmed_handle_match():
         granted_at=datetime.now(UTC),
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
+    tok = {
+        "id": card_id,
+        "user_id": user_id,
+        "campaign_id": campaign_id,
+        "action_type": ConsentActionType.CONTENT_REMOVAL.value,
+        "footprint_ids": {str(fp_confirmed.id)},
+        "consumed_at": datetime.now(UTC),
+    }
 
     with pytest.raises(ConsentViolationError):
         validate_content_removal_authorization(
@@ -395,6 +405,7 @@ def test_action_layer_guard_requires_confirmed_handle_match():
             footprint=fp_confirmed,
             consent=consent,
             identity_signals=[],
+            approval_token=tok,
         )
 
     with pytest.raises(ConsentViolationError):
@@ -404,6 +415,7 @@ def test_action_layer_guard_requires_confirmed_handle_match():
             footprint=fp_confirmed,
             consent=consent,
             identity_signals=["email_hash_match", "username_match"],
+            approval_token=tok,
         )
 
     fp_review = _make_footprint(user_id, campaign_id, platform_id, MatchClassification.REQUIRES_USER_REVIEW)
@@ -415,6 +427,7 @@ def test_action_layer_guard_requires_confirmed_handle_match():
             }
         }
     )
+    tok_review = {**tok, "footprint_ids": {str(fp_review.id)}}
     with pytest.raises(ConsentViolationError):
         validate_content_removal_authorization(
             user_id=user_id,
@@ -422,6 +435,7 @@ def test_action_layer_guard_requires_confirmed_handle_match():
             footprint=fp_review,
             consent=consent_review,
             identity_signals=["authenticated_handle_match"],
+            approval_token=tok_review,
         )
 
     validate_content_removal_authorization(
@@ -430,6 +444,7 @@ def test_action_layer_guard_requires_confirmed_handle_match():
         footprint=fp_confirmed,
         consent=consent,
         identity_signals=["authenticated_handle_match"],
+        approval_token=tok,
     )
 
 

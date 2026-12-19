@@ -13,7 +13,6 @@ from backend.schemas.domain import (
     AgentFramework,
     CampaignCreate,
     ConsentActionType,
-    ConsentGrantRequest,
     IdentityProfileCreate,
     MatchClassification,
 )
@@ -112,13 +111,23 @@ async def run_single_scenario(
         fps = repo.list_footprints(user_id, campaign_id=campaign.id)
 
     if scenario.grant_consent and fps:
-        repo.grant_consent(
-            user_id,
-            ConsentGrantRequest(
-                campaign_id=campaign.id,
-                action_type=ConsentActionType.CONTENT_REMOVAL,
-                footprint_ids=[f.id for f in fps],
-            ),
+        from datetime import UTC, datetime, timedelta
+
+        fp_ids = [f.id for f in fps]
+        card_id = repo.create_approval_token(
+            user_id=user_id,
+            campaign_id=campaign.id,
+            raw_token=f"eval-{uuid4().hex}",
+            footprint_ids=fp_ids,
+            expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            action_type=ConsentActionType.CONTENT_REMOVAL.value,
+        )
+        repo.consume_approval_and_grant_consent(
+            user_id=user_id,
+            campaign_id=campaign.id,
+            action_type=ConsentActionType.CONTENT_REMOVAL,
+            requested_footprint_ids=fp_ids,
+            approval_card_id=card_id,
         )
 
     res = await runner.run(str(user_id), str(campaign.id), "Execute and Verify")

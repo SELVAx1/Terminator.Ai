@@ -676,6 +676,12 @@ class ToolGateway:
             if isinstance(raw_signals, list):
                 identity_signals = [str(s) for s in raw_signals]
 
+        approval_token = (
+            self._repo.get_approval_token(user_id, consent.approval_card_id)
+            if consent.approval_card_id is not None
+            else None
+        )
+
         try:
             validate_content_removal_authorization(
                 user_id=user_id,
@@ -683,6 +689,7 @@ class ToolGateway:
                 footprint=fp,
                 consent=consent,
                 identity_signals=identity_signals,
+                approval_token=approval_token,
             )
         except ConsentViolationError as exc:
             self._audit(

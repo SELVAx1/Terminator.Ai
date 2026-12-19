@@ -36,6 +36,7 @@ def validate_content_removal_authorization(
     footprint: FootprintRead,
     consent: ConsentRead,
     identity_signals: list[str] | None = None,
+    approval_token: dict | None = None,
     now: datetime | None = None,
 ) -> None:
     """Enforce deterministic rules before executing any content removal."""
@@ -45,10 +46,35 @@ def validate_content_removal_authorization(
         raise ConsentViolationError("Consent does not match the active campaign.")
     if consent.action_type != ConsentActionType.CONTENT_REMOVAL:
         raise ConsentViolationError("Consent action_type must be content_removal.")
+    if consent.approval_card_id is None:
+        raise ConsentViolationError(
+            "Consent must reference a server-issued single-use approval_card_id."
+        )
+    if approval_token is None:
+        raise ConsentViolationError(
+            "Consent references a missing or fabricated approval_card_id."
+        )
+    if (
+        str(approval_token.get("user_id")) != str(user_id)
+        or str(approval_token.get("campaign_id")) != str(campaign_id)
+        or str(approval_token.get("action_type", "")) != consent.action_type.value
+        or (
+            approval_token.get("consumed_at") is None
+            and approval_token.get("used_at") is None
+        )
+    ):
+        raise ConsentViolationError(
+            "Approval card binding is invalid, unconsumed, or mismatched."
+        )
 
     validate_consent_active(consent, now=now)
 
     allowed_ids = {str(fid) for fid in consent.target_scope.get("footprint_ids", [])}
+    token_ids = {str(fid) for fid in (approval_token.get("footprint_ids") or [])}
+    if token_ids != allowed_ids:
+        raise ConsentViolationError(
+            "Approval card footprint set does not match consent scope."
+        )
     if str(footprint.id) not in allowed_ids:
         raise ConsentViolationError("Target footprint is not included in the approved consent scope.")
 

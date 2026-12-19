@@ -17,7 +17,6 @@ from backend.schemas.domain import (
     AgentFramework,
     CampaignCreate,
     ConsentActionType,
-    ConsentGrantRequest,
     ContentType,
     IdentityProfileCreate,
     LifecycleStatus,
@@ -261,13 +260,23 @@ async def test_mid_run_challenge_aborts_batch_to_partially_completed():
     cls, _ = toolset.run_classification_stage(user_id=user_id, campaign_id=campaign.id, discovered=disc)
     planned, _ = toolset.run_planning_stage(user_id=user_id, campaign_id=campaign.id, classified=cls)
 
-    repo.grant_consent(
-        user_id,
-        ConsentGrantRequest(
-            campaign_id=campaign.id,
-            action_type=ConsentActionType.CONTENT_REMOVAL,
-            footprint_ids=[UUID(d["footprint_id"]) for d in disc],
-        ),
+    from datetime import UTC, datetime, timedelta
+
+    fp_ids = [UUID(d["footprint_id"]) for d in disc]
+    card_id = repo.create_approval_token(
+        user_id=user_id,
+        campaign_id=campaign.id,
+        raw_token=f"bsc-{uuid4().hex}",
+        footprint_ids=fp_ids,
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+        action_type=ConsentActionType.CONTENT_REMOVAL.value,
+    )
+    repo.consume_approval_and_grant_consent(
+        user_id=user_id,
+        campaign_id=campaign.id,
+        action_type=ConsentActionType.CONTENT_REMOVAL,
+        requested_footprint_ids=fp_ids,
+        approval_card_id=card_id,
     )
 
     executed, st_exec = await toolset.run_execution_stage(
@@ -369,13 +378,23 @@ async def test_blocked_account_halts_and_reports_honestly():
     )
     cls, _ = toolset.run_classification_stage(user_id=user_id, campaign_id=campaign.id, discovered=disc)
     planned, _ = toolset.run_planning_stage(user_id=user_id, campaign_id=campaign.id, classified=cls)
-    repo.grant_consent(
-        user_id,
-        ConsentGrantRequest(
-            campaign_id=campaign.id,
-            action_type=ConsentActionType.CONTENT_REMOVAL,
-            footprint_ids=[UUID(d["footprint_id"]) for d in disc],
-        ),
+    from datetime import UTC, datetime, timedelta
+
+    fp_ids = [UUID(d["footprint_id"]) for d in disc]
+    card_id = repo.create_approval_token(
+        user_id=user_id,
+        campaign_id=campaign.id,
+        raw_token=f"bsc-blk-{uuid4().hex}",
+        footprint_ids=fp_ids,
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+        action_type=ConsentActionType.CONTENT_REMOVAL.value,
+    )
+    repo.consume_approval_and_grant_consent(
+        user_id=user_id,
+        campaign_id=campaign.id,
+        action_type=ConsentActionType.CONTENT_REMOVAL,
+        requested_footprint_ids=fp_ids,
+        approval_card_id=card_id,
     )
     executed, _ = await toolset.run_execution_stage(
         user_id=user_id, campaign_id=campaign.id, planned=planned

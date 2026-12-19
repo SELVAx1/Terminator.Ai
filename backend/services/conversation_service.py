@@ -981,12 +981,13 @@ class ConversationService:
         if eligible_for_approval:
             raw_token = secrets.token_urlsafe(32)
             expires_at = datetime.now(UTC) + timedelta(minutes=30)
-            self._repo.create_approval_token(
+            approval_card_id = self._repo.create_approval_token(
                 user_id=user_id,
                 campaign_id=campaign_id,
                 raw_token=raw_token,
                 footprint_ids=[UUID(item["footprint_id"]) for item in eligible_for_approval],
                 expires_at=expires_at,
+                action_type="content_removal",
             )
             emitted.append(
                 await self._emit(
@@ -996,7 +997,9 @@ class ConversationService:
                     message_type=MessageType.APPROVAL_CARD,
                     payload={
                         "campaign_id": str(campaign_id),
+                        "approval_card_id": str(approval_card_id),
                         "confirm_token": raw_token,
+                        "action_type": "content_removal",
                         "expires_at": expires_at.isoformat(),
                         "items": eligible_for_approval,
                         "status": "pending",
