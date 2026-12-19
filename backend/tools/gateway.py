@@ -33,7 +33,6 @@ from backend.schemas.domain import (
 )
 from backend.security.consent_guard import (
     ConsentViolationError,
-    validate_account_deletion_authorization,
     validate_content_removal_authorization,
 )
 from backend.security.encryption import sha256_text
@@ -856,25 +855,6 @@ class ToolGateway:
         updated_req = self._repo.get_deletion_request_by_idempotency(user_id, idem_key)
         assert updated_req is not None
         return updated_req
-
-    def validate_account_deletion_guard(
-        self,
-        *,
-        user_id: UUID,
-        campaign_id: UUID,
-        vault_id: UUID,
-        consent_id: UUID,
-    ) -> None:
-        """Hard guard blocking irreversible account deletion without explicit confirmation."""
-        consent = self._repo.get_consent(user_id, consent_id)
-        if consent is None:
-            raise ConsentViolationError("Account deletion consent record not found.")
-        validate_account_deletion_authorization(
-            user_id=user_id,
-            campaign_id=campaign_id,
-            vault_id=vault_id,
-            consent=consent,
-        )
 
     # ------------------------------------------------------------------
     # Verification & Workflow Tools

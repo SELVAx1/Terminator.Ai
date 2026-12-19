@@ -123,16 +123,10 @@ async def grant_consent(
 
     platform_slug = None
     if payload.action_type == ConsentActionType.ACCOUNT_DELETION:
-        if payload.vault_id is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="vault_id is required for account_deletion consent.",
-            )
-        vault_rows = repo.list_vault_statuses(user.user_id)
-        vault_row = next((v for v in vault_rows if v.id == payload.vault_id), None)
-        if vault_row is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vault login not found.")
-        platform_slug = vault_row.platform_slug
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Account deletion is disabled until implemented and verified behind a feature flag.",
+        )
 
     consent = repo.grant_consent(
         user_id=user.user_id,
