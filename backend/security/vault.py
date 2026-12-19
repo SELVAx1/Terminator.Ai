@@ -494,6 +494,7 @@ class RunModeDecision:
     global_simulation_off: bool
     platform_opted_in: bool
     vault_connected: bool
+    needs_setup: bool = False
 
     @property
     def is_live(self) -> bool:
@@ -547,6 +548,7 @@ def resolve_run_mode(
             global_simulation_off=global_simulation_off,
             platform_opted_in=platform_opted_in,
             vault_connected=vault_connected,
+            needs_setup=True,
         )
     if not vault_connected:
         return RunModeDecision(

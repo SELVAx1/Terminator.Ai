@@ -95,11 +95,7 @@ class ToolGateway:
         creds = getattr(raw_conn, "_creds", None)
         encryptor = getattr(creds, "_encryptor", None) if creds is not None else None
         stats = campaign.summary_stats if isinstance(campaign.summary_stats, dict) else {}
-        live_platforms = (
-            stats["live_platforms"]
-            if "live_platforms" in stats
-            else (list(PlatformSlug) if not campaign.is_simulation else [])
-        )
+        live_platforms = stats.get("live_platforms", [])
         return resolve_run_mode(
             user_id,
             platform_slug,

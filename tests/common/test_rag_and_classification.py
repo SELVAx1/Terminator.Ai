@@ -85,6 +85,7 @@ def test_rag_prefers_official_docs_and_attaches_citations_to_plan():
             title="IG RAG Plan",
             target_platforms=[PlatformSlug.INSTAGRAM],
             is_simulation=False,
+            live_platforms=[PlatformSlug.INSTAGRAM],
         ),
         AgentFramework.GOOGLE_ADK,
     )

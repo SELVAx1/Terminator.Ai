@@ -245,6 +245,7 @@ async def test_mid_run_challenge_aborts_batch_to_partially_completed():
             title="Partial Abort Test",
             target_platforms=[PlatformSlug.TWITTER],
             is_simulation=False,
+            live_platforms=[PlatformSlug.TWITTER],
         ),
         AgentFramework.GOOGLE_ADK,
     )
@@ -365,6 +366,7 @@ async def test_blocked_account_halts_and_reports_honestly():
             title="Block Honesty Test",
             target_platforms=[PlatformSlug.TWITTER],
             is_simulation=False,
+            live_platforms=[PlatformSlug.TWITTER],
         ),
         AgentFramework.GOOGLE_ADK,
     )

@@ -293,6 +293,7 @@ def _run_conversational_thread_vault_approval(client: TestClient, secret: str, f
             "title": "X Cleanup",
             "target_platforms": ["twitter"],
             "is_simulation": False,
+            "live_platforms": ["twitter"],
         },
     )
     assert thread_resp.status_code == 201
@@ -435,6 +436,7 @@ def test_conversational_challenge_card_and_azure_foundry_parity(monkeypatch):
             "title": "Foundry Challenge Test",
             "target_platforms": ["twitter"],
             "is_simulation": False,
+            "live_platforms": ["twitter"],
         },
     )
     assert thread_resp.status_code == 201
@@ -619,6 +621,7 @@ def test_supabase_migrations_idempotent_and_consistent():
         "0009_durable_flow_state_and_events.sql",
         "0010_execution_jobs.sql",
         "0011_daily_action_counters.sql",
+        "0012_backfill_campaign_live_platforms.sql",
     ]
     sql_0001 = (mig_dir / "0001_initial_schema.sql").read_text(encoding="utf-8")
     sql_0002 = (mig_dir / "0002_rls_policies.sql").read_text(encoding="utf-8")
@@ -658,7 +661,12 @@ def test_conversational_qa_and_greetings_answer_without_scanning(monkeypatch):
     thread = client.post(
         "/api/v1/campaigns/threads",
         headers=headers,
-        json={"title": "Privacy Q&A", "target_platforms": ["twitter"], "is_simulation": False},
+        json={
+            "title": "Privacy Q&A",
+            "target_platforms": ["twitter"],
+            "is_simulation": False,
+            "live_platforms": ["twitter", "instagram"],
+        },
     )
     assert thread.status_code == 201
     cid = thread.json()["id"]

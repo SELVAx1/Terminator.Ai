@@ -207,11 +207,7 @@ class ConversationService:
             if isinstance(getattr(campaign, "summary_stats", None), dict)
             else {}
         )
-        live_platforms = (
-            stats["live_platforms"]
-            if "live_platforms" in stats
-            else (list(PlatformSlug) if not campaign.is_simulation else [])
-        )
+        live_platforms = stats.get("live_platforms", [])
         return resolve_run_mode(
             user_id,
             platform,
@@ -598,6 +594,29 @@ class ConversationService:
                 )
                 emitted.append(reminder)
                 return emitted
+
+        if not campaign.is_simulation and all(decisions[p].needs_setup for p in target_platforms):
+            missing_names = ", ".join(p.value.title() for p in target_platforms)
+            emitted.append(
+                await self._emit(
+                    user_id=user_id,
+                    campaign_id=campaign_id,
+                    role=MessageRole.SYSTEM,
+                    message_type=MessageType.PROGRESS_UPDATE,
+                    payload={
+                        "stage": "discovery",
+                        "status": "needs_setup",
+                        "execution_mode": "needs_setup",
+                        "mode_reason": decisions[target_platforms[0]].reason,
+                        "message": (
+                            f"Setup required: Live mode is enabled, but no platform is opted in "
+                            f"for {missing_names}. Opt in under Live Mode Opt-In (or turn "
+                            f"Simulation Sandbox Mode back on) before running discovery."
+                        ),
+                    },
+                )
+            )
+            return emitted
 
         live_targets = [
             p
