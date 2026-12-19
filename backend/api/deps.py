@@ -36,11 +36,6 @@ def _get_in_memory_repo() -> InMemoryRepository:
 
 
 @lru_cache
-def get_rate_limiter() -> PlatformRateLimiter:
-    return PlatformRateLimiter()
-
-
-@lru_cache
 def get_rag_service() -> RAGPolicyService:
     return RAGPolicyService()
 
@@ -50,6 +45,12 @@ def get_repository(settings: Settings = Depends(get_settings)) -> TerminatorRepo
     if client is not None:
         return SupabaseRepository(client)
     return _get_in_memory_repo()
+
+
+def get_rate_limiter(
+    repo: TerminatorRepository = Depends(get_repository),
+) -> PlatformRateLimiter:
+    return PlatformRateLimiter(repo=repo)
 
 
 def get_token_encryptor(settings: Settings = Depends(get_settings)) -> TokenEncryptor | None:
@@ -105,6 +106,7 @@ def _cached_session_manager(
         max_actions_per_session=max_session_actions,
         daily_cap_per_account=daily_cap,
         encryptor=encryptor,
+        start_maintenance_timer=enable_live_browser,
         page_factory=(
             create_playwright_page_factory(headless=headless)
             if enable_live_browser

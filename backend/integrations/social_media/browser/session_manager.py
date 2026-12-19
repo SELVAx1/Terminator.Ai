@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 if os.name == "nt":  # pragma: no cover - platform branch
     import msvcrt
@@ -195,6 +195,10 @@ class SessionManager:
         page_factory: Callable[[Path], Any] | None = None,
         visible_page_factory: Callable[[Path], Any] | None = None,
         encryptor: TokenEncryptor | None = None,
+        instance_id: str | None = None,
+        heartbeat_interval_seconds: float = 30.0,
+        stale_session_seconds: int = 90,
+        start_maintenance_timer: bool = False,
     ) -> None:
         self._repo = repo
         self._session_ttl = timedelta(hours=session_ttl_hours)
@@ -203,6 +207,11 @@ class SessionManager:
         self._page_factory = page_factory
         self._visible_page_factory = visible_page_factory
         self._encryptor = encryptor
+        self._instance_id = instance_id or uuid4().hex
+        self._heartbeat_interval = heartbeat_interval_seconds
+        self._stale_session_seconds = stale_session_seconds
+        self._stop_event = threading.Event()
+        self._maintenance_thread: threading.Thread | None = None
         self._live_pages: dict[tuple[UUID, PlatformSlug], Any] = {}
         self._live_locks: dict[tuple[UUID, PlatformSlug], ProfileFileLock] = {}
         self._live_profile_dirs: dict[tuple[UUID, PlatformSlug], Path] = {}
@@ -221,6 +230,70 @@ class SessionManager:
         self._root.mkdir(parents=True, exist_ok=True)
         self._chmod_0700(self._root)
         self.startup_sweep()
+        self.reconcile_stale_live_sessions(stale_after_seconds=self._stale_session_seconds)
+        if start_maintenance_timer:
+            self._start_maintenance_timer()
+
+    def _start_maintenance_timer(self) -> None:
+        if self._maintenance_thread is not None and self._maintenance_thread.is_alive():
+            return
+        self._stop_event.clear()
+
+        def _loop() -> None:
+            while not self._stop_event.wait(self._heartbeat_interval):
+                with contextlib.suppress(Exception):
+                    self.touch_live_heartbeats()
+                    self.reconcile_stale_live_sessions(
+                        stale_after_seconds=self._stale_session_seconds
+                    )
+
+        self._maintenance_thread = threading.Thread(
+            target=_loop, daemon=True, name=f"session-hb-{self._instance_id[:6]}"
+        )
+        self._maintenance_thread.start()
+
+    def stop_background_tasks(self) -> None:
+        """Stop the periodic heartbeat and stale-session reconcile thread cleanly."""
+        self._stop_event.set()
+        if self._maintenance_thread is not None:
+            self._maintenance_thread.join(timeout=2.0)
+            self._maintenance_thread = None
+
+    def touch_live_heartbeats(self, *, now: datetime | None = None) -> int:
+        """Refresh heartbeat_at for all live browser sessions owned by this instance."""
+        ts = now or datetime.now(UTC)
+        updated = 0
+        for user_id, platform in list(self._live_pages.keys()):
+            profile_dir = self._live_profile_dirs.get((user_id, platform))
+            with contextlib.suppress(Exception):
+                self._repo.upsert_live_session(
+                    user_id=user_id,
+                    platform_slug=platform,
+                    instance_id=self._instance_id,
+                    profile_dir=str(profile_dir or ""),
+                    status="live",
+                    heartbeat_at=ts,
+                )
+                updated += 1
+        return updated
+
+    def reconcile_stale_live_sessions(
+        self, *, stale_after_seconds: int = 90, now: datetime | None = None
+    ) -> int:
+        """Reclaim only rows whose heartbeat_at is older than stale_after_seconds."""
+        try:
+            return int(
+                self._repo.reconcile_stale_live_sessions(
+                    stale_after_seconds=stale_after_seconds, now=now
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - fail safe on transient DB lookup error
+            logger.warning(
+                "Skipping stale live_sessions reconcile (%s: %s).",
+                type(exc).__name__,
+                exc,
+            )
+            return 0
 
     @staticmethod
     def _chmod_0700(path: Path) -> None:
@@ -631,13 +704,21 @@ class SessionManager:
 
     def close_live_page(self, user_id: UUID, platform: PlatformSlug) -> None:
         """Close live browser page and release its file lock without deleting or encrypting profile."""
-        self._live_profile_dirs.pop((user_id, platform), None)
+        tracked_dir = self._live_profile_dirs.pop((user_id, platform), None)
         live_page = self._live_pages.pop((user_id, platform), None)
         if live_page is not None and hasattr(live_page, "close_background"):
             live_page.close_background()
         live_lock = self._live_locks.pop((user_id, platform), None)
         if live_lock is not None:
             live_lock.release()
+        with contextlib.suppress(Exception):
+            self._repo.upsert_live_session(
+                user_id=user_id,
+                platform_slug=platform,
+                instance_id=self._instance_id,
+                profile_dir=str(tracked_dir or ""),
+                status="disconnected",
+            )
 
     def close_session(self, user_id: UUID, platform: PlatformSlug) -> None:
         """Close the active session and encrypt idle session cookies between sessions."""
@@ -654,6 +735,14 @@ class SessionManager:
                 platform,
                 base_override=self._persistent_root,
                 create=False,
+            )
+        with contextlib.suppress(Exception):
+            self._repo.upsert_live_session(
+                user_id=user_id,
+                platform_slug=platform,
+                instance_id=self._instance_id,
+                profile_dir=str(tracked_dir),
+                status="disconnected",
             )
         ephemeral_dir = self.profile_path(user_id, platform)
         if tracked_dir != ephemeral_dir and tracked_dir.exists():
@@ -696,6 +785,14 @@ class SessionManager:
         self._live_locks[(user_id, platform)] = lock
         self._live_profile_dirs[(user_id, platform)] = target_dir
         self._live_pages[(user_id, platform)] = page
+        with contextlib.suppress(Exception):
+            self._repo.upsert_live_session(
+                user_id=user_id,
+                platform_slug=platform,
+                instance_id=self._instance_id,
+                profile_dir=str(target_dir),
+                status="live",
+            )
         return page
 
     def get_visible_page_factory(self) -> Callable[[Path], Any] | None:
@@ -945,4 +1042,5 @@ class SessionManager:
 
     def __del__(self) -> None:
         with contextlib.suppress(Exception):
+            self.stop_background_tasks()
             self.release_all_locks()

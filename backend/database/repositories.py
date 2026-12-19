@@ -531,6 +531,58 @@ class TerminatorRepository(ABC):
     ) -> UUID | None:
         raise NotImplementedError
 
+    # Durable live session heartbeats & row-per-call rate limits
+    @abstractmethod
+    def upsert_live_session(
+        self,
+        *,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        instance_id: str,
+        profile_dir: str,
+        status: str,
+        heartbeat_at: datetime | None = None,
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_live_sessions(self) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def reconcile_stale_live_sessions(
+        self, *, stale_after_seconds: int = 90, now: datetime | None = None
+    ) -> int:
+        raise NotImplementedError
+
+    @abstractmethod
+    def record_rate_limit_call(
+        self, user_id: str, platform_slug: str, called_at: datetime
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def count_rate_limit_calls(
+        self, user_id: str, platform_slug: str, since: datetime
+    ) -> int:
+        raise NotImplementedError
+
+    @abstractmethod
+    def prune_rate_limit_calls(self, *, before: datetime) -> int:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_rate_limit_cooldown(
+        self, user_id: str, platform_slug: str
+    ) -> datetime | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def set_rate_limit_cooldown(
+        self, user_id: str, platform_slug: str, cooldown_until: datetime
+    ) -> datetime:
+        raise NotImplementedError
+
 
 class InMemoryRepository(TerminatorRepository):
     """In-memory repository for offline tests and local development."""
@@ -553,6 +605,10 @@ class InMemoryRepository(TerminatorRepository):
         self.approval_tokens: dict[str, dict[str, Any]] = {}
         self.approval_tokens_by_id: dict[UUID, dict[str, Any]] = {}
         self._approval_lock = Lock()
+        self.live_sessions: dict[tuple[UUID, PlatformSlug], dict[str, Any]] = {}
+        self.rate_limit_calls: list[dict[str, Any]] = []
+        self.rate_limit_cooldowns: dict[tuple[str, str], datetime] = {}
+        self._runtime_lock = Lock()
 
     def list_platforms(self) -> list[SocialPlatformRead]:
         return sorted(self.platforms, key=lambda p: p.priority_order)
@@ -1399,6 +1455,99 @@ class InMemoryRepository(TerminatorRepository):
             rec["consumed_at"] = now
             rec["used_at"] = now
             return rec["id"]
+
+    def upsert_live_session(
+        self,
+        *,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        instance_id: str,
+        profile_dir: str,
+        status: str,
+        heartbeat_at: datetime | None = None,
+    ) -> None:
+        hb = heartbeat_at or datetime.now(UTC)
+        with self._runtime_lock:
+            existing = self.live_sessions.get((user_id, platform_slug))
+            self.live_sessions[(user_id, platform_slug)] = {
+                "user_id": user_id,
+                "platform_slug": platform_slug,
+                "instance_id": instance_id,
+                "profile_dir": profile_dir,
+                "status": status,
+                "started_at": existing["started_at"] if existing and status == "live" else hb,
+                "heartbeat_at": hb,
+                "disconnected_at": None if status == "live" else hb,
+            }
+
+    def list_live_sessions(self) -> list[dict[str, Any]]:
+        with self._runtime_lock:
+            return [dict(r) for r in self.live_sessions.values()]
+
+    def reconcile_stale_live_sessions(
+        self, *, stale_after_seconds: int = 90, now: datetime | None = None
+    ) -> int:
+        check_time = now or datetime.now(UTC)
+        cutoff = check_time - timedelta(seconds=stale_after_seconds)
+        reclaimed = 0
+        with self._runtime_lock:
+            for row in self.live_sessions.values():
+                if row["status"] != "live":
+                    continue
+                hb = row["heartbeat_at"]
+                hb_utc = hb.replace(tzinfo=UTC) if hb.tzinfo is None else hb
+                if hb_utc < cutoff:
+                    row["status"] = "disconnected"
+                    row["disconnected_at"] = check_time
+                    reclaimed += 1
+        return reclaimed
+
+    def record_rate_limit_call(
+        self, user_id: str, platform_slug: str, called_at: datetime
+    ) -> None:
+        with self._runtime_lock:
+            self.rate_limit_calls.append(
+                {
+                    "user_id": user_id,
+                    "platform_slug": platform_slug,
+                    "called_at": called_at,
+                }
+            )
+
+    def count_rate_limit_calls(
+        self, user_id: str, platform_slug: str, since: datetime
+    ) -> int:
+        with self._runtime_lock:
+            return sum(
+                1
+                for r in self.rate_limit_calls
+                if r["user_id"] == user_id
+                and r["platform_slug"] == platform_slug
+                and r["called_at"] >= since
+            )
+
+    def prune_rate_limit_calls(self, *, before: datetime) -> int:
+        with self._runtime_lock:
+            kept = [r for r in self.rate_limit_calls if r["called_at"] >= before]
+            removed = len(self.rate_limit_calls) - len(kept)
+            self.rate_limit_calls = kept
+            return removed
+
+    def get_rate_limit_cooldown(
+        self, user_id: str, platform_slug: str
+    ) -> datetime | None:
+        with self._runtime_lock:
+            return self.rate_limit_cooldowns.get((user_id, platform_slug))
+
+    def set_rate_limit_cooldown(
+        self, user_id: str, platform_slug: str, cooldown_until: datetime
+    ) -> datetime:
+        with self._runtime_lock:
+            key = (user_id, platform_slug)
+            existing = self.rate_limit_cooldowns.get(key)
+            effective = max(existing, cooldown_until) if existing else cooldown_until
+            self.rate_limit_cooldowns[key] = effective
+            return effective
 
 
 class SupabaseRepository(TerminatorRepository):
@@ -2389,3 +2538,116 @@ class SupabaseRepository(TerminatorRepository):
             ).eq("id", rec["id"]).execute()
             return None
         return UUID(str(rec["id"]))
+
+    def upsert_live_session(
+        self,
+        *,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        instance_id: str,
+        profile_dir: str,
+        status: str,
+        heartbeat_at: datetime | None = None,
+    ) -> None:
+        hb = (heartbeat_at or datetime.now(UTC)).isoformat()
+        payload: dict[str, Any] = {
+            "user_id": str(user_id),
+            "platform_slug": platform_slug.value,
+            "instance_id": instance_id,
+            "profile_dir": profile_dir,
+            "status": status,
+            "heartbeat_at": hb,
+            "disconnected_at": None if status == "live" else hb,
+        }
+        self._client.table("live_sessions").upsert(
+            payload, on_conflict="user_id,platform_slug"
+        ).execute()
+
+    def list_live_sessions(self) -> list[dict[str, Any]]:
+        resp = self._client.table("live_sessions").select("*").execute()
+        out: list[dict[str, Any]] = []
+        for row in resp.data or []:
+            item = dict(row)
+            item["user_id"] = UUID(str(row["user_id"]))
+            item["platform_slug"] = PlatformSlug(row["platform_slug"])
+            item["heartbeat_at"] = datetime.fromisoformat(str(row["heartbeat_at"]))
+            out.append(item)
+        return out
+
+    def reconcile_stale_live_sessions(
+        self, *, stale_after_seconds: int = 90, now: datetime | None = None
+    ) -> int:
+        check_time = now or datetime.now(UTC)
+        cutoff = (check_time - timedelta(seconds=stale_after_seconds)).isoformat()
+        resp = (
+            self._client.table("live_sessions")
+            .update({"status": "disconnected", "disconnected_at": check_time.isoformat()})
+            .eq("status", "live")
+            .lt("heartbeat_at", cutoff)
+            .execute()
+        )
+        return len(resp.data or [])
+
+    def record_rate_limit_call(
+        self, user_id: str, platform_slug: str, called_at: datetime
+    ) -> None:
+        self._client.table("rate_limit_calls").insert(
+            {
+                "user_id": user_id,
+                "platform_slug": platform_slug,
+                "called_at": called_at.isoformat(),
+            }
+        ).execute()
+
+    def count_rate_limit_calls(
+        self, user_id: str, platform_slug: str, since: datetime
+    ) -> int:
+        resp = (
+            self._client.table("rate_limit_calls")
+            .select("id", count="exact")
+            .eq("user_id", user_id)
+            .eq("platform_slug", platform_slug)
+            .gte("called_at", since.isoformat())
+            .execute()
+        )
+        return int(resp.count if resp.count is not None else len(resp.data or []))
+
+    def prune_rate_limit_calls(self, *, before: datetime) -> int:
+        resp = (
+            self._client.table("rate_limit_calls")
+            .delete()
+            .lt("called_at", before.isoformat())
+            .execute()
+        )
+        return len(resp.data or [])
+
+    def get_rate_limit_cooldown(
+        self, user_id: str, platform_slug: str
+    ) -> datetime | None:
+        resp = (
+            self._client.table("rate_limit_cooldowns")
+            .select("cooldown_until")
+            .eq("user_id", user_id)
+            .eq("platform_slug", platform_slug)
+            .limit(1)
+            .execute()
+        )
+        if not resp.data:
+            return None
+        return datetime.fromisoformat(str(resp.data[0]["cooldown_until"]))
+
+    def set_rate_limit_cooldown(
+        self, user_id: str, platform_slug: str, cooldown_until: datetime
+    ) -> datetime:
+        resp = self._client.rpc(
+            "set_rate_limit_cooldown",
+            {
+                "p_user_id": user_id,
+                "p_platform_slug": platform_slug,
+                "p_cooldown_until": cooldown_until.isoformat(),
+            },
+        ).execute()
+        val = resp.data
+        if isinstance(val, list):
+            val = val[0] if val else cooldown_until.isoformat()
+        return datetime.fromisoformat(str(val))
