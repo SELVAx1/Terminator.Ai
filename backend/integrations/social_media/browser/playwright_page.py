@@ -505,7 +505,9 @@ class PlaywrightBrowserPage:
         except _BROWSER_SAFE_ERRORS:
             return None
 
-    async def extract_feed_items(self, max_items: int = 50) -> list[DiscoveredItem]:
+    async def extract_feed_items(
+        self, max_items: int = 50, max_scrolls: int = 10
+    ) -> list[DiscoveredItem]:
         script = """
         (limit) => {
             const origin = window.location.origin;
@@ -539,40 +541,61 @@ class PlaywrightBrowserPage:
             });
         }
         """
-
-        async def _do() -> Any:
-            page = await self._ensure_page_inner()
-            return await page.evaluate(script, max_items)
-
-        try:
-            raw_rows = await self._on_pw_loop(_do())
-        except _BROWSER_SAFE_ERRORS:
-            raw_rows = []
+        scroll_script = "() => { window.scrollTo(0, document.body ? document.body.scrollHeight : 0); return window.scrollY || 0; }"
 
         results: list[DiscoveredItem] = []
         seen_urls: set[str] = set()
-        for row in raw_rows or []:
-            src = str(row.get("source_url") or "").strip()
-            if not src or src in seen_urls:
-                continue
-            seen_urls.add(src)
-            raw_author = row.get("author_handle")
-            author_handle = (
-                _derive_handle(str(raw_author))
-                if isinstance(raw_author, str) and raw_author.startswith(("http://", "https://", "/"))
-                else (str(raw_author).lstrip("@") if raw_author else _derive_handle(src))
-            )
-            results.append(
-                DiscoveredItem(
-                    external_item_id=_derive_item_id(src),
-                    content_type=ContentType.POST,
-                    source_url=src,
-                    text_content=str(row.get("text") or src),
-                    author_handle=author_handle,
-                    metadata={"extracted_via": "playwright"},
-                )
-            )
-        return results[:max_items]
+        screens_read = 0
+        cap = max(1, max_scrolls)
+
+        async def _collect_all() -> tuple[list[DiscoveredItem], int]:
+            nonlocal screens_read
+            page = await self._ensure_page_inner()
+            for step in range(cap):
+                screens_read += 1
+                raw_rows = await page.evaluate(script, max_items)
+                added = 0
+                for row in raw_rows or []:
+                    src = str(row.get("source_url") or "").strip()
+                    if not src or src in seen_urls:
+                        continue
+                    seen_urls.add(src)
+                    raw_author = row.get("author_handle")
+                    author_handle = (
+                        _derive_handle(str(raw_author))
+                        if isinstance(raw_author, str)
+                        and raw_author.startswith(("http://", "https://", "/"))
+                        else (str(raw_author).lstrip("@") if raw_author else _derive_handle(src))
+                    )
+                    results.append(
+                        DiscoveredItem(
+                            external_item_id=_derive_item_id(src),
+                            content_type=ContentType.POST,
+                            source_url=src,
+                            text_content=str(row.get("text") or src),
+                            author_handle=author_handle,
+                            metadata={"extracted_via": "playwright"},
+                        )
+                    )
+                    added += 1
+                    if len(results) >= max_items:
+                        return results[:max_items], screens_read
+                if step > 0 and added == 0:
+                    break
+                if step + 1 < cap:
+                    await page.evaluate(scroll_script)
+                    if hasattr(page, "wait_for_timeout"):
+                        await page.wait_for_timeout(400)
+            return results[:max_items], screens_read
+
+        try:
+            items, screens_read = await self._on_pw_loop(_collect_all())
+        except _BROWSER_SAFE_ERRORS:
+            items = results[:max_items]
+
+        self.last_screens_read = screens_read
+        logger.info("feed_extract screens_read=%d items=%d", screens_read, len(items))
+        return items
 
     async def _diagnose_empty_feed(self) -> tuple[str, str]:
         """Distinguish page load failure, login/challenge wall, genuinely empty, vs selector mismatch."""

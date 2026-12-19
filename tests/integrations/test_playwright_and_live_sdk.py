@@ -95,7 +95,9 @@ class _FakeRawPlaywrightPage:
         assert mask is not None
         return b"masked-png"
 
-    async def evaluate(self, _script: str, _limit: int):
+    async def evaluate(self, script: str, _limit: int | None = None):
+        if "scrollTo" in script:
+            return 0
         return [
             {
                 "source_url": "https://x.com/alex_pw/status/888001",
