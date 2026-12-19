@@ -68,6 +68,7 @@ class BrowserSessionConnector(SocialConnector):
         session_manager: SessionManager,
         public_transport: httpx.AsyncBaseTransport | None = None,
         pause_func: Callable[[float], Awaitable[None]] | None = None,
+        rate_limiter: Any | None = None,
     ) -> None:
         self.selectors = selectors
         self.platform_slug = selectors.platform_slug
@@ -77,6 +78,7 @@ class BrowserSessionConnector(SocialConnector):
         self._sessions = session_manager
         self._public_transport = public_transport
         self._pause = pause_func or asyncio.sleep
+        self._rate_limiter = rate_limiter
         self._session_handles: dict[tuple[UUID, str], tuple[Any, str | None]] = {}
         self._logged_missing_handle: set[tuple[UUID, str]] = set()
 
@@ -629,7 +631,7 @@ class BrowserSessionConnector(SocialConnector):
         )
 
     async def check_public_accessibility(self, source_url: str) -> dict[str, Any]:
-        """Re-fetch public URL without cookies; detect 404, unavailable text, or login wall."""
+        """Re-fetch public URL without cookies; primary gone signal is HTTP 404/410, text corroborates."""
         async with httpx.AsyncClient(
             transport=self._public_transport, follow_redirects=True, timeout=10.0
         ) as client:
@@ -637,7 +639,9 @@ class BrowserSessionConnector(SocialConnector):
                 resp = await client.get(source_url)
                 final_url = str(resp.url).lower()
                 body_lower = resp.text.lower()
-                login_wall = any(m in final_url for m in self.selectors.login_wall_url_markers)
+                login_wall = any(m in final_url for m in self.selectors.login_wall_url_markers) or any(
+                    m in body_lower for m in self.selectors.login_wall_body_markers
+                )
                 unavailable = any(m in body_lower for m in self.selectors.unavailable_markers)
                 return {
                     "url": source_url,
@@ -649,57 +653,51 @@ class BrowserSessionConnector(SocialConnector):
             except httpx.HTTPError as exc:
                 return {"url": source_url, "http_status": None, "accessible": None, "error": str(exc)}
 
-    async def verify_item_removal(
-        self,
+    @staticmethod
+    def _combine_verification_views(
         *,
-        external_item_id: str | None,
-        source_url: str,
-        user_id: UUID | None = None,
+        public_probe: dict[str, Any],
+        auth_absent: bool | None,
+        auth_note: str | None = None,
     ) -> VerificationProbeResult:
-        """Dual-view verification: authenticated view + public URL re-fetch.
-
-        - 404 alone -> PUBLICLY_INACCESSIBLE
-        - Login wall or unexpected redirect -> INCONCLUSIVE
-        - Logged-out authenticated page -> NEVER read as "item not found" (INCONCLUSIVE)
-        - CONFIRMED_REMOVED -> requires BOTH views to agree
-        """
-        public_probe = await self.check_public_accessibility(source_url)
         pub_status = public_probe.get("http_status")
         pub_login_wall = bool(public_probe.get("login_wall"))
         pub_unavailable = bool(public_probe.get("unavailable_text"))
-
-        auth_absent: bool | None = None
-        if user_id is not None:
-            page = self._sessions.get_active_page(user_id, self.platform_slug)
-            if page is not None:
-                await page.goto(source_url)
-                if await self._is_logged_out(page) or not await self._is_logged_in(page):
-                    # Rule: A logged-out page is NEVER read as "item not found"
-                    return VerificationProbeResult(
-                        outcome=VerificationOutcome.INCONCLUSIVE,
-                        http_status=pub_status,
-                        api_confirmed_absent=None,
-                        notes="Authenticated view was logged out; cannot confirm removal.",
-                    )
-                auth_absent = not await page.has_selector(self.selectors.feed_item_selector)
+        # Primary gone signal is structural HTTP 404/410; text markers only corroborate.
+        pub_absent = pub_status in (404, 410) or pub_unavailable
+        pub_accessible = public_probe.get("accessible") is True
 
         if pub_login_wall:
             return VerificationProbeResult(
                 outcome=VerificationOutcome.INCONCLUSIVE,
                 http_status=pub_status,
                 api_confirmed_absent=auth_absent,
-                notes="Public URL redirected to login wall; reported honestly as INCONCLUSIVE.",
+                notes="Public URL hit a login wall (URL or body); reported honestly as INCONCLUSIVE.",
             )
-
-        if auth_absent is False or public_probe.get("accessible") is True:
+        if pub_absent and auth_absent is False:
+            return VerificationProbeResult(
+                outcome=VerificationOutcome.VISIBILITY_CHANGED,
+                http_status=pub_status,
+                api_confirmed_absent=False,
+                notes=(
+                    "Visibility restricted / shadow-removed: gone publicly (404/410) "
+                    "but still visible in authenticated view."
+                ),
+            )
+        if pub_accessible and auth_absent is True:
+            return VerificationProbeResult(
+                outcome=VerificationOutcome.STILL_PUBLICLY_AVAILABLE,
+                http_status=pub_status,
+                api_confirmed_absent=True,
+                notes="Disagreement: absent in authenticated view but still publicly accessible.",
+            )
+        if auth_absent is False or pub_accessible:
             return VerificationProbeResult(
                 outcome=VerificationOutcome.STILL_PUBLICLY_AVAILABLE,
                 http_status=pub_status,
                 api_confirmed_absent=auth_absent,
                 notes="Item still visible in authenticated or public view.",
             )
-
-        pub_absent = pub_status in (404, 410) or pub_unavailable
         if auth_absent is True and pub_absent:
             return VerificationProbeResult(
                 outcome=VerificationOutcome.CONFIRMED_REMOVED,
@@ -707,18 +705,124 @@ class BrowserSessionConnector(SocialConnector):
                 api_confirmed_absent=True,
                 notes="Both authenticated view and public re-fetch agree item is removed.",
             )
-
         if pub_absent:
             return VerificationProbeResult(
                 outcome=VerificationOutcome.PUBLICLY_INACCESSIBLE,
                 http_status=pub_status,
                 api_confirmed_absent=auth_absent,
-                notes="Public URL returned 404/unavailable without authenticated confirmation.",
+                notes=auth_note or "Public URL returned 404/410 without authenticated confirmation.",
             )
-
         return VerificationProbeResult(
             outcome=VerificationOutcome.INCONCLUSIVE,
             http_status=pub_status,
             api_confirmed_absent=auth_absent,
-            notes="Verification signals incomplete.",
+            notes=auth_note or "Verification signals incomplete.",
         )
+
+    async def verify_batch_removals(
+        self,
+        *,
+        items: list[dict[str, str | None]],
+        user_id: UUID | None = None,
+    ) -> dict[str, VerificationProbeResult]:
+        """Verify a batch opening at most ONE authenticated session and rate-limiting the pass."""
+        if user_id is not None and self._rate_limiter is not None:
+            self._rate_limiter.check_and_consume(str(user_id), self.slug)
+
+        public_probes: dict[str, dict[str, Any]] = {}
+        for item in items:
+            url = str(item.get("source_url") or "")
+            if url:
+                public_probes[url] = await self.check_public_accessibility(url)
+
+        auth_map: dict[str, bool | None] = {u: None for u in public_probes}
+        auth_note: str | None = None
+        page: Any = None
+        opened_short_session = False
+
+        if user_id is not None and public_probes:
+            existing_page = self._sessions.get_active_page(user_id, self.platform_slug)
+            if existing_page is not None:
+                page = existing_page
+            else:
+                try:
+                    page, auth = await self.ensure_authenticated(user_id)
+                except ProfileLockError as exc:
+                    auth_note = f"Profile lock held; verification deferred ({exc})."
+                    page = None
+                    auth = None
+                if auth is not None and auth.outcome != LoginOutcome.LOGGED_IN:
+                    if page is not None:
+                        self._sessions.close_live_page(user_id, self.platform_slug)
+                    reason_l = (auth.reason or "").lower()
+                    if "lock" in reason_l:
+                        auth_note = f"Profile lock held; verification deferred ({auth.reason})."
+                    else:
+                        auth_note = f"Authenticated verification unavailable ({auth.reason or auth.outcome.value})."
+                    page = None
+                elif page is not None:
+                    opened_short_session = True
+
+        try:
+            if page is not None:
+                # Single profile extract for batch diff; fall back to per-URL only if needed.
+                visible_urls: set[str] | None = None
+                if len(public_probes) > 1 and hasattr(page, "extract_feed_items"):
+                    try:
+                        feed_items = await page.extract_feed_items(max_items=max(50, len(public_probes) * 5))
+                        visible_urls = {i.source_url.rstrip("/").lower() for i in feed_items if i.source_url}
+                    except (RuntimeError, TimeoutError, OSError, ValueError):
+                        visible_urls = None
+
+                for url in public_probes:
+                    norm_u = url.rstrip("/").lower()
+                    if visible_urls is not None and norm_u in visible_urls:
+                        auth_map[url] = False
+                        continue
+                    await page.goto(url)
+                    if await self._is_logged_out(page) or not await self._is_logged_in(page):
+                        # Rule: A logged-out page is NEVER read as "item not found" -> INCONCLUSIVE
+                        return {
+                            u: VerificationProbeResult(
+                                outcome=VerificationOutcome.INCONCLUSIVE,
+                                http_status=public_probes[u].get("http_status"),
+                                api_confirmed_absent=None,
+                                notes="Authenticated view was logged out; cannot confirm removal.",
+                            )
+                            for u in public_probes
+                        }
+                    auth_map[url] = not await page.has_selector(self.selectors.feed_item_selector)
+        finally:
+            if opened_short_session and user_id is not None:
+                self._sessions.close_live_page(user_id, self.platform_slug)
+
+        results: dict[str, VerificationProbeResult] = {}
+        for url, probe in public_probes.items():
+            if auth_note and "lock held" in auth_note.lower() and auth_map[url] is None:
+                results[url] = VerificationProbeResult(
+                    outcome=VerificationOutcome.INCONCLUSIVE,
+                    http_status=probe.get("http_status"),
+                    api_confirmed_absent=None,
+                    notes=auth_note,
+                )
+            else:
+                results[url] = self._combine_verification_views(
+                    public_probe=probe,
+                    auth_absent=auth_map[url],
+                    auth_note=auth_note,
+                )
+        return results
+
+    async def verify_item_removal(
+        self,
+        *,
+        external_item_id: str | None,
+        source_url: str,
+        user_id: UUID | None = None,
+    ) -> VerificationProbeResult:
+        """Dual-view verification delegating to single-session verify_batch_removals."""
+        res_map = await self.verify_batch_removals(
+            items=[{"external_item_id": external_item_id, "source_url": source_url}],
+            user_id=user_id,
+        )
+        return res_map[source_url]

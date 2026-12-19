@@ -32,7 +32,28 @@ class PlatformSelectorConfig:
     confirm_delete_button: str
     deletion_confirmed_indicator: str
     unavailable_markers: tuple[str, ...] = field(
-        default=("post unavailable", "this post has been deleted", "sorry, this page isn't available", "page not found")
+        default=(
+            "post unavailable",
+            "this post has been deleted",
+            "this post is no longer available",
+            "sorry, this page isn't available",
+            "content isn't available",
+            "hmm...this page doesn't exist",
+            "this account doesn't exist",
+            "deleted by user",
+            "removed by reddit",
+            "page not found",
+        )
+    )
+    login_wall_body_markers: tuple[str, ...] = field(
+        default=(
+            "log in to continue",
+            "please log in to continue",
+            "sign in to view",
+            "you must log in",
+            "log in to instagram",
+            "log in to x",
+        )
     )
     login_wall_url_markers: tuple[str, ...] = field(
         default=("/login", "/i/flow/login", "/accounts/login", "/checkpoint")
