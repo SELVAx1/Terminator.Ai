@@ -8,6 +8,7 @@ import {
   FailedItemInfo,
   Footprint,
   FrameworkComparisonReport,
+  HealthResponse,
   IdentityProfile,
   MessageType,
   PlatformSlug,
@@ -36,7 +37,7 @@ async function request<T>(path: string, token?: string, init?: RequestInit): Pro
 }
 
 export const api = {
-  health: () => request<{ status: string; agent_framework: string }>("/health"),
+  health: () => request<HealthResponse>("/health"),
   listPlatforms: () => request<SocialPlatform[]>("/platforms"),
   listProfiles: (token: string) => request<IdentityProfile[]>("/profiles", token),
   createProfile: (

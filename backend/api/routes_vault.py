@@ -3,6 +3,7 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 
 from backend.api.deps import (
     get_audit_service,
@@ -39,6 +40,7 @@ from backend.security.vault import (
 from backend.services.audit_service import AuditService
 from backend.services.connect_session_service import (
     ConnectSessionService,
+    InteractiveBrowserUnavailableError,
     SessionHealthProbeError,
     validate_probe_and_store_session,
 )
@@ -89,6 +91,15 @@ async def start_connect_session_flow(
             campaign_id=campaign_id,
             settings=settings,
             session_manager=session_manager,
+        )
+    except InteractiveBrowserUnavailableError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            content={
+                "detail": str(exc),
+                "error_code": exc.error_code.value,
+                "fallback_endpoint": exc.fallback_endpoint,
+            },
         )
     except ProfileLockError as exc:
         raise HTTPException(

@@ -67,6 +67,15 @@ def get_credential_provider(
     return CredentialProvider(repo=repo, encryptor=encryptor)
 
 
+def _display_hint_available() -> bool:
+    """Cheap pre-check for interactive desktop availability (launch still try/excepts)."""
+    import os
+
+    if os.name == "nt":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
 @lru_cache
 def _cached_session_manager(
     mode: str,
@@ -103,7 +112,7 @@ def _cached_session_manager(
         ),
         visible_page_factory=(
             create_playwright_page_factory(headless=False)
-            if enable_live_browser
+            if enable_live_browser and not headless and _display_hint_available()
             else None
         ),
     )

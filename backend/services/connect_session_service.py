@@ -30,6 +30,7 @@ from backend.schemas.domain import (
     MessageType,
     PlatformSlug,
     VaultAccountStatusRead,
+    VaultErrorCode,
 )
 from backend.security.encryption import TokenEncryptor
 from backend.security.vault import (
@@ -48,6 +49,21 @@ logger = logging.getLogger(__name__)
 
 class SessionHealthProbeError(RuntimeError):
     """Raised when an imported or captured session fails isolated 0700 home-page probing."""
+
+
+class InteractiveBrowserUnavailableError(RuntimeError):
+    """Raised when interactive guided login cannot run in this server/headless runtime."""
+
+    def __init__(self, platform: PlatformSlug, detail: str | None = None) -> None:
+        self.error_code = VaultErrorCode.INTERACTIVE_BROWSER_UNAVAILABLE
+        self.fallback_endpoint = f"/api/v1/accounts/vault/{platform.value}/import-session"
+        super().__init__(
+            detail
+            or (
+                f"Interactive browser login is unavailable in this runtime environment. "
+                f"Use the session import endpoint instead: POST {self.fallback_endpoint}"
+            )
+        )
 
 
 async def _close_page(page: Any) -> None:
@@ -273,6 +289,11 @@ class ConnectSessionService:
                 self._flows.pop(existing_id, None)
 
         selectors = PLATFORM_SELECTORS[platform]
+        # Fail before acquiring any profile lock when headless or no visible browser factory exists.
+        factory = session_manager.get_visible_page_factory()
+        if settings.browser_headless or factory is None:
+            raise InteractiveBrowserUnavailableError(platform)
+
         profile_dir = session_manager.persistent_profile_path(user_id, platform)
         logger.info(
             "connect_session start platform=%s profile_path=%s",
@@ -281,15 +302,17 @@ class ConnectSessionService:
         )
         lock = session_manager.acquire_profile_lock(profile_dir)
 
-        factory = session_manager.get_visible_page_factory()
-        if factory is None:
-            lock.release()
-            raise RuntimeError(
-                "Interactive browser factory is unavailable in this runtime environment."
-            )
-
         try:
             page = factory(profile_dir)
+        except (RuntimeError, OSError) as exc:
+            lock.release()
+            raise InteractiveBrowserUnavailableError(
+                platform,
+                (
+                    f"Interactive browser failed to launch ({type(exc).__name__}: {exc}). "
+                    f"Use POST /api/v1/accounts/vault/{platform.value}/import-session instead."
+                ),
+            ) from exc
         except Exception:
             lock.release()
             raise

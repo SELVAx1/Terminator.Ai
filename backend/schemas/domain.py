@@ -181,6 +181,10 @@ ConnectSessionStatus = Literal[
 ]
 
 
+class VaultErrorCode(StrEnum):
+    INTERACTIVE_BROWSER_UNAVAILABLE = "interactive_browser_unavailable"
+
+
 class ConnectSessionStartRequest(BaseModel):
     vault_consent_accepted: bool = Field(
         default=False,

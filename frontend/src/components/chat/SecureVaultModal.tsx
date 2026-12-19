@@ -58,6 +58,28 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
 
   // Advanced fallback import state
   const [showAdvancedFallback, setShowAdvancedFallback] = useState(false);
+  const [interactiveBrowserAvailable, setInteractiveBrowserAvailable] = useState(true);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    api
+      .health()
+      .then((h) => {
+        if (!active) return;
+        const available = h.interactive_browser_available !== false;
+        setInteractiveBrowserAvailable(available);
+        if (!available) {
+          setShowAdvancedFallback(true);
+        }
+      })
+      .catch(() => {
+        // Keep current UI state on transient health check error; backend 501 remains backstop.
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
   const [storageStateJson, setStorageStateJson] = useState("");
   const [instructions, setInstructions] = useState<SessionExportInstructions | null>(null);
 
@@ -418,6 +440,12 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
                 </button>
               )}
             </div>
+          </div>
+        ) : !interactiveBrowserAvailable ? (
+          <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+            Guided browser login is not available on this headless server. Use the exported{" "}
+            <span className="font-mono">storageState</span> JSON import section below to connect{" "}
+            {selectedLabel}.
           </div>
         ) : (
           <form onSubmit={(e) => void handleStartGuidedConnect(e)} className="mt-4 space-y-3">

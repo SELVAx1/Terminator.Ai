@@ -41,6 +41,20 @@ export interface SocialPlatform {
   is_enabled: boolean;
 }
 
+export const VaultErrorCode = {
+  INTERACTIVE_BROWSER_UNAVAILABLE: "interactive_browser_unavailable",
+} as const;
+
+export type VaultErrorCodeValue = (typeof VaultErrorCode)[keyof typeof VaultErrorCode];
+
+export interface HealthResponse {
+  status: string;
+  service: string;
+  agent_framework: string;
+  environment: string;
+  interactive_browser_available: boolean;
+}
+
 export type ConnectSessionStatus =
   | "awaiting_login"
   | "challenge_detected"
