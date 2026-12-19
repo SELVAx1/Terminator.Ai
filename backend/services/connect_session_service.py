@@ -147,6 +147,7 @@ async def validate_probe_and_store_session(
         candidate_state,
         min_remaining_seconds=600,
         session_ttl_hours=settings.session_ttl_hours,
+        max_cookie_ttl_days=settings.max_imported_session_days,
     )
 
     if session_manager._page_factory is not None:
@@ -181,12 +182,7 @@ async def validate_probe_and_store_session(
 
     encrypted_state = encryptor.encrypt(validated.to_storage_state_json())
     verified_at = datetime.now(UTC)
-    expiry_source = (
-        "session_cookie"
-        if validated.soonest_cookie_expiry is not None
-        and validated.soonest_cookie_expiry <= validated.effective_expires_at
-        else "fallback_default"
-    )
+    expiry_source = validated.expiry_source
     vault_status = repo.upsert_session_vault(
         user_id=user_id,
         platform_slug=platform,

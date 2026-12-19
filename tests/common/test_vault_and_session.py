@@ -85,6 +85,69 @@ def test_storage_state_validation_allowlist_cookies_and_ttl():
     assert len(res.cookies) == 3
     assert len(res.origins) == 1
     assert res.effective_expires_at <= now + timedelta(seconds=7205)
+    assert res.expiry_source == "auth_cookie"
+
+    # A 30-day auth cookie MUST NOT be truncated to 24h (regression test for Item 7)
+    thirty_days = 30 * 86400
+    long_state = _valid_x_storage_state(expiry_offset_seconds=thirty_days)
+    # Add a 5-minute analytics cookie (must NOT shorten the session) and a -1 session cookie
+    long_state["cookies"].append(
+        {
+            "name": "_ga_analytics",
+            "value": "track",
+            "domain": ".x.com",
+            "path": "/",
+            "expires": (now + timedelta(minutes=5)).timestamp(),
+        }
+    )
+    long_state["cookies"].append(
+        {
+            "name": "session_flag",
+            "value": "1",
+            "domain": ".x.com",
+            "path": "/",
+            "expires": -1,
+        }
+    )
+    res_long = validate_storage_state(
+        PlatformSlug.TWITTER,
+        long_state,
+        min_remaining_seconds=600,
+        session_ttl_hours=24,
+        max_cookie_ttl_days=90,
+        now=now,
+    )
+    assert res_long.expiry_source == "auth_cookie"
+    assert now + timedelta(days=29, hours=23) <= res_long.effective_expires_at <= now + timedelta(days=30, seconds=5)
+
+    # A 365-day auth cookie is capped at max_cookie_ttl_days (90d)
+    res_capped = validate_storage_state(
+        PlatformSlug.TWITTER,
+        _valid_x_storage_state(expiry_offset_seconds=365 * 86400),
+        session_ttl_hours=24,
+        max_cookie_ttl_days=90,
+        now=now,
+    )
+    assert res_capped.effective_expires_at <= now + timedelta(days=90, seconds=5)
+    assert res_capped.effective_expires_at >= now + timedelta(days=89, hours=23)
+
+    # Auth cookies all having expires=-1 fall back to session_ttl_hours
+    session_only = _valid_x_storage_state(expiry_offset_seconds=0)
+    for c in session_only["cookies"]:
+        c["expires"] = -1
+    res_fb = validate_storage_state(
+        PlatformSlug.TWITTER,
+        session_only,
+        session_ttl_hours=24,
+        now=now,
+    )
+    assert res_fb.expiry_source == "fallback_default"
+    assert now + timedelta(hours=23, minutes=59) <= res_fb.effective_expires_at <= now + timedelta(hours=24, seconds=5)
+
+    # An auth cookie already expired in the past is rejected at import
+    expired_state = _valid_x_storage_state(expiry_offset_seconds=-3600)
+    with pytest.raises(SessionImportValidationError, match="expired"):
+        validate_storage_state(PlatformSlug.TWITTER, expired_state, now=now)
 
     # Disallowed domain fails cleanly
     bad_domain = {

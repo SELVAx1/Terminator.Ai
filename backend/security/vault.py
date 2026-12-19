@@ -144,6 +144,7 @@ class ValidatedSessionState:
     origins: list[dict[str, Any]]
     soonest_cookie_expiry: datetime | None
     effective_expires_at: datetime
+    expiry_source: str = "fallback_default"
 
     def to_storage_state_json(self) -> str:
         return json.dumps({"cookies": self.cookies, "origins": self.origins})
@@ -155,6 +156,7 @@ def validate_storage_state(
     *,
     min_remaining_seconds: int = 600,
     session_ttl_hours: int = 24,
+    max_cookie_ttl_days: int = 90,
     now: datetime | None = None,
 ) -> ValidatedSessionState:
     """Validate Playwright storageState JSON against exact domain, auth-cookie, and expiry rules."""
@@ -210,7 +212,9 @@ def validate_storage_state(
             f"Missing required {platform.value} session cookie(s): {', '.join(missing_or_empty)}."
         )
 
-    soonest_expiry: datetime | None = None
+    # Scope expiry calculation strictly to platform auth cookies (ignore tracking/analytics cookies).
+    # Playwright writes expires=-1 for session cookies; treat <= 0 or non-finite as "no expiry".
+    soonest_auth_expiry: datetime | None = None
     min_cutoff = ref + timedelta(seconds=min_remaining_seconds)
     for req_name in spec.required_cookies:
         raw_exp = cookie_by_name[req_name].get("expires")
@@ -222,15 +226,33 @@ def validate_storage_state(
             raise SessionImportValidationError(
                 f"Cookie '{req_name}' has invalid 'expires' timestamp."
             ) from exc
-        if exp_ts <= 0:
+        if not math.isfinite(exp_ts) or exp_ts <= 0:
             continue
         exp_dt = datetime.fromtimestamp(exp_ts, tz=UTC)
         if exp_dt <= min_cutoff:
             raise SessionImportValidationError(
                 f"Required cookie '{req_name}' is expired or expires within 10 minutes."
             )
-        if soonest_expiry is None or exp_dt < soonest_expiry:
-            soonest_expiry = exp_dt
+        if soonest_auth_expiry is None or exp_dt < soonest_auth_expiry:
+            soonest_auth_expiry = exp_dt
+
+    soonest_any_expiry: datetime | None = None
+    if soonest_auth_expiry is None:
+        for ck in validated_cookies:
+            raw_exp = ck.get("expires")
+            if raw_exp is None or raw_exp == -1:
+                continue
+            try:
+                exp_ts = float(raw_exp)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(exp_ts) or exp_ts <= 0:
+                continue
+            exp_dt = datetime.fromtimestamp(exp_ts, tz=UTC)
+            if exp_dt <= ref:
+                continue
+            if soonest_any_expiry is None or exp_dt < soonest_any_expiry:
+                soonest_any_expiry = exp_dt
 
     raw_origins = parsed.get("origins", [])
     if not isinstance(raw_origins, list):
@@ -247,15 +269,25 @@ def validate_storage_state(
             )
         validated_origins.append(orig)
 
-    ttl_deadline = ref + timedelta(hours=session_ttl_hours)
-    effective_expires = (
-        min(soonest_expiry, ttl_deadline) if soonest_expiry is not None else ttl_deadline
-    )
+    max_cap = ref + timedelta(days=max(1, max_cookie_ttl_days))
+    if soonest_auth_expiry is not None:
+        soonest_expiry: datetime | None = soonest_auth_expiry
+        effective_expires = min(soonest_auth_expiry, max_cap)
+        expiry_source = "auth_cookie"
+    elif soonest_any_expiry is not None:
+        soonest_expiry = soonest_any_expiry
+        effective_expires = min(soonest_any_expiry, max_cap)
+        expiry_source = "any_cookie_fallback"
+    else:
+        soonest_expiry = None
+        effective_expires = ref + timedelta(hours=session_ttl_hours)
+        expiry_source = "fallback_default"
     return ValidatedSessionState(
         cookies=validated_cookies,
         origins=validated_origins,
         soonest_cookie_expiry=soonest_expiry,
         effective_expires_at=effective_expires,
+        expiry_source=expiry_source,
     )
 
 

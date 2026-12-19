@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     # Browser Session & Documented Rate-Limit Controls
     browser_profile_root: str = ""
     session_ttl_hours: int = 24
+    # Upper cap applied to real imported auth cookie expiry timestamps (in days).
+    max_imported_session_days: int = 90
     # Configurable fallback TTL for persistent browser profile sessions when the session cookie
     # carries no usable expiry (must never fall back to 24 hours).
     persistent_session_fallback_days: int = 30
