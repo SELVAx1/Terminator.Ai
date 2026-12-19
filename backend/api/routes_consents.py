@@ -221,7 +221,7 @@ async def approve_card_and_execute(
         try:
             for idx, fid in enumerate(payload.footprint_ids, start=1):
                 fp = repo.get_footprint(user.user_id, fid)
-                if fp is None:
+                if fp is None or fp.duplicate_of_id is not None:
                     repo.update_execution_job(user.user_id, job_id, {"processed_items": idx})
                     continue
                 slug = platforms_by_id.get(fp.platform_id, PlatformSlug.TWITTER)

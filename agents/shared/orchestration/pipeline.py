@@ -175,6 +175,16 @@ class SharedAgentToolSet:
         touched_platforms: set[PlatformSlug] = set()
 
         for fp, slug in planned:
+            if fp.duplicate_of_id is not None:
+                tool_calls.append(
+                    {
+                        "tool": "execute_supported_content_removal",
+                        "footprint_id": str(fp.id),
+                        "duplicate_of_id": str(fp.duplicate_of_id),
+                        "skipped": "duplicate",
+                    }
+                )
+                continue
             if fp.removal_strategy not in (
                 RemovalStrategy.BROWSER_SESSION,
                 RemovalStrategy.SIMULATED,
