@@ -14,6 +14,7 @@ from backend.database.repositories import TerminatorRepository
 from backend.integrations.social_media.browser.connector import BrowserSessionConnector
 from backend.integrations.social_media.browser.selectors import PLATFORM_SELECTORS
 from backend.integrations.social_media.browser.session_manager import (
+    PersistentProfileDeleteTrigger,
     ProfileFileLock,
     SessionManager,
 )
@@ -697,7 +698,11 @@ class ConnectSessionService:
             flow.lock.release()
             flow.lock = None
         if session_manager._repo.get_session_ciphertext(user_id, platform) is None:
-            session_manager.wipe_persistent_profile(user_id, platform)
+            session_manager.wipe_persistent_profile(
+                user_id,
+                platform,
+                trigger=PersistentProfileDeleteTrigger.USER_DISCONNECT,
+            )
         if flow.status in ("awaiting_login", "challenge_detected"):
             flow.status = "failed"
             flow.detail = "Cancelled by user. Nothing stored."

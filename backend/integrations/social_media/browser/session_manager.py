@@ -1,13 +1,17 @@
 """Ephemeral tmpfs (0700) per-(user, platform) browser profile and challenge session manager."""
 
 import contextlib
+import logging
 import os
 import shutil
+import tarfile
 import tempfile
 import threading
+import zlib
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -19,7 +23,37 @@ else:  # pragma: no cover - platform branch
 
 from backend.database.repositories import TerminatorRepository
 from backend.schemas.domain import BrowserSessionRead, PlatformSlug
+from backend.security.encryption import TokenEncryptionError, TokenEncryptor
 from backend.security.sanitization import sanitize_challenge_url
+
+logger = logging.getLogger(__name__)
+
+ORPHAN_SWEEP_MIN_AGE = timedelta(hours=24)
+
+# Only archive session-carrying files (never cache/GPU/shader/service-worker bloat).
+_SESSION_INCLUDE_REL_PATHS: tuple[str, ...] = (
+    "Default/Network/Cookies",
+    "Default/Network/Cookies-journal",
+    "Default/Cookies",
+    "Default/Cookies-journal",
+    "Default/Local Storage",
+    "Default/Session Storage",
+    "Default/Preferences",
+    "Default/Secure Preferences",
+    "Local State",
+)
+
+
+class PersistentProfileDeleteTrigger(StrEnum):
+    """The ONLY three lifecycle triggers permitted to delete a persistent profile."""
+
+    USER_DISCONNECT = "user_disconnect"
+    DETECTED_EXPIRY = "detected_expiry"
+    STARTUP_SWEEP_ORPHAN = "startup_sweep_orphan"
+
+
+class SessionReconnectRequiredError(RuntimeError):
+    """Raised when an encrypted idle profile cannot be decrypted and must be reconnected."""
 
 
 class ProfileLockError(RuntimeError):
@@ -160,6 +194,7 @@ class SessionManager:
         daily_cap_per_account: int = 100,
         page_factory: Callable[[Path], Any] | None = None,
         visible_page_factory: Callable[[Path], Any] | None = None,
+        encryptor: TokenEncryptor | None = None,
     ) -> None:
         self._repo = repo
         self._session_ttl = timedelta(hours=session_ttl_hours)
@@ -167,6 +202,7 @@ class SessionManager:
         self._daily_cap = daily_cap_per_account
         self._page_factory = page_factory
         self._visible_page_factory = visible_page_factory
+        self._encryptor = encryptor
         self._live_pages: dict[tuple[UUID, PlatformSlug], Any] = {}
         self._live_locks: dict[tuple[UUID, PlatformSlug], ProfileFileLock] = {}
         self._live_profile_dirs: dict[tuple[UUID, PlatformSlug], Path] = {}
@@ -200,8 +236,8 @@ class SessionManager:
     def profile_path(self, user_id: UUID, platform: PlatformSlug) -> Path:
         return self._root / self.profile_dir_name(user_id, platform)
 
-    def startup_sweep(self) -> int:
-        """Delete any orphaned ephemeral profile directories on tmpfs (preserves persistent root)."""
+    def startup_sweep(self, *, now: datetime | None = None) -> int:
+        """Delete orphaned ephemeral dirs, and fail-safely sweep unowned persistent profiles >24h old."""
         removed = 0
         if not self._root.exists():
             return 0
@@ -213,6 +249,58 @@ class SessionManager:
             ):
                 shutil.rmtree(child, ignore_errors=True)
                 removed += 1
+
+        if self._persistent_root is None or not self._persistent_root.exists():
+            return removed
+
+        # Fail safe: if ownership lookup raises, skip the persistent sweep and delete nothing.
+        try:
+            owned_keys = self._repo.list_active_persistent_profile_keys()
+        except Exception as exc:  # noqa: BLE001 - fail safe: keep all profiles if lookup fails
+            logger.warning(
+                "Skipping persistent profile startup sweep because ownership lookup failed (%s: %s).",
+                type(exc).__name__,
+                exc,
+            )
+            return removed
+
+        check_time = (now or datetime.now(UTC)).timestamp()
+        min_age_seconds = ORPHAN_SWEEP_MIN_AGE.total_seconds()
+        for user_dir in list(self._persistent_root.iterdir()):
+            if not user_dir.is_dir():
+                continue
+            user_id_str = user_dir.name
+            for entry in list(user_dir.iterdir()):
+                if entry.name.endswith(".enc"):
+                    plat_str = entry.name[:-4]
+                elif entry.is_dir():
+                    plat_str = entry.name
+                else:
+                    continue
+                if (user_id_str, plat_str) in owned_keys:
+                    continue
+                try:
+                    age_seconds = check_time - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if age_seconds < min_age_seconds:
+                    continue
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    with contextlib.suppress(OSError):
+                        entry.unlink()
+                removed += 1
+                logger.info(
+                    "Deleted orphaned persistent profile user_id=%s platform=%s trigger=%s path=%s",
+                    user_id_str,
+                    plat_str,
+                    PersistentProfileDeleteTrigger.STARTUP_SWEEP_ORPHAN.value,
+                    entry,
+                )
+            with contextlib.suppress(OSError):
+                if user_dir.exists() and not any(user_dir.iterdir()):
+                    user_dir.rmdir()
         return removed
 
     def persistent_profile_path(
@@ -257,22 +345,175 @@ class SessionManager:
         if path.exists():
             shutil.rmtree(path, ignore_errors=True)
 
-    def wipe_persistent_profile(self, user_id: UUID, platform: PlatformSlug) -> None:
-        """Close any live lock and wipe the persistent Chrome profile directory on explicit delete/expiry."""
+    @staticmethod
+    def _encrypted_archive_path(profile_dir: Path) -> Path:
+        return profile_dir.with_name(f"{profile_dir.name}.enc")
+
+    def _encrypt_persistent_profile_idle(
+        self, user_id: UUID, platform: PlatformSlug, profile_dir: Path
+    ) -> bool:
+        """Encrypt session-carrying files between sessions; keep plaintext intact on any error.
+
+        Note: cookies are encrypted between sessions. While Chromium runs, it writes
+        its active profile to disk in plaintext.
+        """
+        if self._encryptor is None or not profile_dir.exists():
+            return False
+
+        enc_path = self._encrypted_archive_path(profile_dir)
+        tmp_tar_path: Path | None = None
+        tmp_enc_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=profile_dir.parent, prefix=".prof_tar_", suffix=".tgz", delete=False
+            ) as tmp_tar:
+                tmp_tar_path = Path(tmp_tar.name)
+            archived_any = False
+            with tarfile.open(tmp_tar_path, mode="w:gz") as tf:
+                for rel in _SESSION_INCLUDE_REL_PATHS:
+                    candidate = profile_dir / rel
+                    if candidate.exists():
+                        tf.add(candidate, arcname=rel, recursive=True)
+                        archived_any = True
+            if not archived_any:
+                return False
+
+            raw_bytes = tmp_tar_path.read_bytes()
+            ciphertext = self._encryptor.encrypt_bytes(raw_bytes)
+
+            with tempfile.NamedTemporaryFile(
+                dir=profile_dir.parent, prefix=".prof_enc_", suffix=".tmp", delete=False
+            ) as tmp_enc:
+                tmp_enc_path = Path(tmp_enc.name)
+                tmp_enc.write(ciphertext)
+                tmp_enc.flush()
+                os.fsync(tmp_enc.fileno())
+            self._chmod_0700(tmp_enc_path)
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_enc_path, 0o600)
+            os.replace(tmp_enc_path, enc_path)
+            tmp_enc_path = None
+        except Exception as exc:  # noqa: BLE001 - keep plaintext intact on any archive/encrypt/IO failure
+            logger.warning(
+                "Failed to encrypt idle persistent profile user_id=%s platform=%s (%s: %s); keeping plaintext.",
+                user_id,
+                platform.value,
+                type(exc).__name__,
+                exc,
+            )
+            return False
+        finally:
+            if tmp_tar_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_tar_path.unlink(missing_ok=True)
+            if tmp_enc_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_enc_path.unlink(missing_ok=True)
+
+        # Only delete plaintext AFTER the .enc archive is durably fsynced and replaced on disk.
+        shutil.rmtree(profile_dir, ignore_errors=True)
+        return True
+
+    def _restore_persistent_profile_if_encrypted(
+        self, user_id: UUID, platform: PlatformSlug, profile_dir: Path
+    ) -> None:
+        """Restore encrypted idle profile archive into profile_dir; mark reconnect-needed on error."""
+        enc_path = self._encrypted_archive_path(profile_dir)
+        if profile_dir.exists() or not enc_path.exists():
+            return
+        if self._encryptor is None:
+            return
+
+        tmp_tar_path: Path | None = None
+        try:
+            plaintext = self._encryptor.decrypt_bytes(enc_path.read_bytes())
+            with tempfile.NamedTemporaryFile(
+                dir=enc_path.parent, prefix=".prof_dec_", suffix=".tgz", delete=False
+            ) as tmp_tar:
+                tmp_tar_path = Path(tmp_tar.name)
+                tmp_tar.write(plaintext)
+                tmp_tar.flush()
+
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            self._chmod_0700(profile_dir)
+            base_resolved = profile_dir.resolve()
+            with tarfile.open(tmp_tar_path, mode="r:gz") as tf:
+                for member in tf.getmembers():
+                    member_path = (base_resolved / member.name).resolve()
+                    if not str(member_path).startswith(str(base_resolved)):
+                        raise tarfile.TarError("Unsafe archive member path rejected.")
+                    tf.extract(member, path=base_resolved, filter="data")
+        except (TokenEncryptionError, tarfile.TarError, OSError, EOFError, zlib.error) as exc:
+            logger.warning(
+                "Corrupt or undecryptable persistent profile archive user_id=%s platform=%s (%s); "
+                "deleting archive and marking reconnect_required.",
+                user_id,
+                platform.value,
+                type(exc).__name__,
+            )
+            shutil.rmtree(profile_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                enc_path.unlink(missing_ok=True)
+            existing = self._repo.get_browser_session(user_id, platform)
+            self._repo.upsert_browser_session(
+                user_id=user_id,
+                platform_slug=platform,
+                profile_dir_name=self.profile_dir_name(user_id, platform),
+                session_status="expired",
+                expires_at=datetime.now(UTC),
+                actions_executed_count=0,
+                detected_at=existing.detected_at if existing else None,
+                block_type=existing.block_type if existing else None,
+                cooldown_until=existing.cooldown_until if existing else None,
+                consecutive_blocks=existing.consecutive_blocks if existing else 0,
+            )
+            raise SessionReconnectRequiredError(
+                f"Encrypted session for {platform.value} could not be decrypted. Please reconnect."
+            ) from exc
+        finally:
+            if tmp_tar_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_tar_path.unlink(missing_ok=True)
+
+    def wipe_persistent_profile(
+        self,
+        user_id: UUID,
+        platform: PlatformSlug,
+        *,
+        trigger: PersistentProfileDeleteTrigger,
+    ) -> None:
+        """Delete persistent profile & idle archive strictly for the 3 approved lifecycle triggers."""
+        if not isinstance(trigger, PersistentProfileDeleteTrigger):
+            raise ValueError(  # noqa: TRY004 - explicit contract check for approved trigger enum
+                f"Invalid persistent profile deletion trigger {trigger!r}; "
+                "must be one of user_disconnect, detected_expiry, or startup_sweep_orphan."
+            )
         live_page = self._live_pages.pop((user_id, platform), None)
         if live_page is not None and hasattr(live_page, "close_background"):
             live_page.close_background()
         live_lock = self._live_locks.pop((user_id, platform), None)
         if live_lock is not None:
             live_lock.release()
+        self._live_profile_dirs.pop((user_id, platform), None)
         p_path = get_persistent_profile_path(
             user_id,
             platform,
             base_override=self._persistent_root,
             create=False,
         )
+        enc_path = self._encrypted_archive_path(p_path)
         if p_path.exists():
             shutil.rmtree(p_path, ignore_errors=True)
+        if enc_path.exists():
+            with contextlib.suppress(OSError):
+                enc_path.unlink()
+        logger.info(
+            "Deleted persistent profile user_id=%s platform=%s trigger=%s path=%s",
+            user_id,
+            platform.value,
+            trigger.value,
+            p_path,
+        )
         # Prune empty user/persistent wrapper dirs when scoped under self._persistent_root
         if self._persistent_root is not None:
             with contextlib.suppress(OSError):
@@ -389,7 +630,7 @@ class SessionManager:
             )
 
     def close_live_page(self, user_id: UUID, platform: PlatformSlug) -> None:
-        """Close live browser page and release its file lock without deleting persistent profile."""
+        """Close live browser page and release its file lock without deleting or encrypting profile."""
         self._live_profile_dirs.pop((user_id, platform), None)
         live_page = self._live_pages.pop((user_id, platform), None)
         if live_page is not None and hasattr(live_page, "close_background"):
@@ -397,6 +638,26 @@ class SessionManager:
         live_lock = self._live_locks.pop((user_id, platform), None)
         if live_lock is not None:
             live_lock.release()
+
+    def close_session(self, user_id: UUID, platform: PlatformSlug) -> None:
+        """Close the active session and encrypt idle session cookies between sessions."""
+        tracked_dir = self._live_profile_dirs.pop((user_id, platform), None)
+        live_page = self._live_pages.pop((user_id, platform), None)
+        if live_page is not None and hasattr(live_page, "close_background"):
+            live_page.close_background()
+        live_lock = self._live_locks.pop((user_id, platform), None)
+        if live_lock is not None:
+            live_lock.release()
+        if tracked_dir is None:
+            tracked_dir = get_persistent_profile_path(
+                user_id,
+                platform,
+                base_override=self._persistent_root,
+                create=False,
+            )
+        ephemeral_dir = self.profile_path(user_id, platform)
+        if tracked_dir != ephemeral_dir and tracked_dir.exists():
+            self._encrypt_persistent_profile_idle(user_id, platform, tracked_dir)
 
     def open_or_reuse_page(
         self,
@@ -420,6 +681,8 @@ class SessionManager:
                 return existing
 
         target_dir = profile_dir or self.allocate_profile_dir(user_id, platform)
+        if profile_dir is not None:
+            self._restore_persistent_profile_if_encrypted(user_id, platform, target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         self._chmod_0700(target_dir)
         if self._page_factory is None:
@@ -634,8 +897,13 @@ class SessionManager:
         *,
         now: datetime | None = None,
     ) -> None:
-        """Wipe 0700 profile directory and mark session expired while preserving cooldown metadata."""
+        """Wipe ephemeral & persistent profiles on detected expiry while preserving cooldown metadata."""
         self.wipe_profile(user_id, platform)
+        self.wipe_persistent_profile(
+            user_id,
+            platform,
+            trigger=PersistentProfileDeleteTrigger.DETECTED_EXPIRY,
+        )
         existing = self._repo.get_browser_session(user_id, platform)
         check_time = now or datetime.now(UTC)
         self._repo.upsert_browser_session(
@@ -654,7 +922,11 @@ class SessionManager:
     def destroy_session(self, user_id: UUID, platform: PlatformSlug) -> None:
         """Destroy ephemeral and persistent profile directories and mark session destroyed."""
         self.wipe_profile(user_id, platform)
-        self.wipe_persistent_profile(user_id, platform)
+        self.wipe_persistent_profile(
+            user_id,
+            platform,
+            trigger=PersistentProfileDeleteTrigger.USER_DISCONNECT,
+        )
         self._repo.upsert_browser_session(
             user_id=user_id,
             platform_slug=platform,

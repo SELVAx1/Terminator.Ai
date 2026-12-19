@@ -76,8 +76,8 @@ def _cached_session_manager(
     daily_cap: int,
     headless: bool,
     enable_live_browser: bool,
+    token_encryption_key: str = "",
 ) -> SessionManager:
-    # Persist live browser contexts & _live_pages across requests in both InMemory and Supabase modes
     # Persist live browser contexts & _live_pages across requests in both InMemory and Supabase modes.
     # In non-live/test environments without an explicit profile_root, keep persistent profiles inside temp
     # so automated tests never touch read-only OS AppData directories.
@@ -86,12 +86,16 @@ def _cached_session_manager(
         if enable_live_browser
         else str(Path(tempfile.gettempdir()) / "terminator-test-profiles")
     )
+    encryptor = None
+    if token_encryption_key and not token_encryption_key.startswith("REPLACE_WITH"):
+        encryptor = TokenEncryptor(token_encryption_key)
     return SessionManager(
         repo=_get_in_memory_repo(),
         profile_root=effective_root,
         session_ttl_hours=ttl_hours,
         max_actions_per_session=max_session_actions,
         daily_cap_per_account=daily_cap,
+        encryptor=encryptor,
         page_factory=(
             create_playwright_page_factory(headless=headless)
             if enable_live_browser
@@ -118,6 +122,7 @@ def get_session_manager(
         settings.daily_action_cap_per_account,
         settings.browser_headless,
         settings.app_env != "test",
+        settings.token_encryption_key,
     )
     mgr._repo = repo
     return mgr

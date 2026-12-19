@@ -173,6 +173,11 @@ class TerminatorRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def list_active_persistent_profile_keys(self) -> set[tuple[str, str]]:
+        """Return {(user_id_str, platform_slug_str)} for active unexpired vault rows."""
+        raise NotImplementedError
+
+    @abstractmethod
     def delete_vault_login(self, user_id: UUID, platform_slug: PlatformSlug) -> bool:
         raise NotImplementedError
 
@@ -645,6 +650,20 @@ class InMemoryRepository(TerminatorRepository):
             for (uid, _), row in self.vault_rows.items()
             if uid == user_id
         ]
+
+    def list_active_persistent_profile_keys(self) -> set[tuple[str, str]]:
+        now = datetime.now(UTC)
+        active: set[tuple[str, str]] = set()
+        for (uid, plat), row in self.vault_rows.items():
+            if row.get("status") != "active":
+                continue
+            exp = row.get("session_expires_at")
+            if exp is not None:
+                exp_dt = exp.replace(tzinfo=UTC) if exp.tzinfo is None else exp
+                if exp_dt <= now:
+                    continue
+            active.add((str(uid), plat.value))
+        return active
 
     def delete_vault_login(self, user_id: UUID, platform_slug: PlatformSlug) -> bool:
         removed = self.vault_rows.pop((user_id, platform_slug), None)
@@ -1545,6 +1564,30 @@ class SupabaseRepository(TerminatorRepository):
             row["platform_slug"] = slug
             out.append(VaultAccountStatusRead(**row))
         return out
+
+    def list_active_persistent_profile_keys(self) -> set[tuple[str, str]]:
+        now = datetime.now(UTC)
+        slug_by_id = {str(p.id): p.slug.value for p in self.list_platforms()}
+        resp = (
+            self._client.table("credential_vault")
+            .select("user_id, platform_id, status, session_expires_at")
+            .eq("status", "active")
+            .execute()
+        )
+        active: set[tuple[str, str]] = set()
+        for row in resp.data or []:
+            slug = slug_by_id.get(str(row.get("platform_id", "")))
+            if not slug:
+                continue
+            raw_exp = row.get("session_expires_at")
+            if raw_exp:
+                exp_dt = datetime.fromisoformat(str(raw_exp))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=UTC)
+                if exp_dt <= now:
+                    continue
+            active.add((str(row["user_id"]), slug))
+        return active
 
     def delete_vault_login(self, user_id: UUID, platform_slug: PlatformSlug) -> bool:
         platform = self.get_platform_by_slug(platform_slug)
