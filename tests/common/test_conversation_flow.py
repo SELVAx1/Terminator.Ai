@@ -2025,7 +2025,8 @@ def test_campaign_platform_label_matches_resolved_request_platform(monkeypatch):
     )
     fetched1 = client.get(f"/api/v1/campaigns/{cid1}", headers=headers)
     assert fetched1.status_code == 200
-    assert fetched1.json()["target_platforms"] == ["instagram"]
+    # Per Item 18, a single message must NOT silently overwrite an existing campaign's target_platforms.
+    assert fetched1.json()["target_platforms"] == ["twitter"]
 
     # 2. Thread created with initial_message about Instagram -> immediately labelled ["instagram"]
     t2 = client.post(

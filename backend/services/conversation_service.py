@@ -71,6 +71,15 @@ _SANDBOX_ACK_RE = re.compile(
     r"(?i)\b(?:use\s+(?:the\s+)?demo|demo\s+account|continue\s+(?:with\s+|in\s+)?(?:the\s+)?(?:demo|sandbox)|"
     r"run\s+(?:simulated\s+)?(?:demo|sandbox)|acknowledge\s+sandbox|proceed\s+(?:with|in)\s+(?:demo|sandbox))\b"
 )
+_YES_CONFIRM_RE = re.compile(
+    r"(?i)^\s*(?:yes|yep|yeah|sure|ok(?:ay)?|confirm|switch|do\s+it)\s*[!.,]*\s*$"
+)
+_NO_DECLINE_RE = re.compile(
+    r"(?i)^\s*(?:no|nope|cancel|keep(?:\s+current(?:\s+scope)?)?)\s*[!.,]*\s*$"
+)
+_ADD_PLATFORM_RE = re.compile(
+    r"(?i)\b(?:and\s+.+\s+too|also\s+(?:add\s+)?|plus\s+|as\s+well)\b"
+)
 logger = logging.getLogger(__name__)
 PLATFORM_PROFILE_URL_TEMPLATES: dict[PlatformSlug, str] = {
     PlatformSlug.TWITTER: "https://x.com/{handle}",
@@ -507,6 +516,59 @@ class ConversationService:
         if is_sandbox_ack:
             acknowledged_sandbox_platforms.update(pending_sandbox_platforms)
 
+        stats = campaign.summary_stats if isinstance(campaign.summary_stats, dict) else {}
+        pending_scope_raw = stats.get("pending_scope_platforms")
+        if isinstance(pending_scope_raw, list) and pending_scope_raw:
+            pending_scope = [
+                PlatformSlug(p)
+                for p in pending_scope_raw
+                if p in PlatformSlug._value2member_map_
+            ]
+            if pending_scope and _YES_CONFIRM_RE.match(text):
+                campaign = (
+                    self._repo.update_campaign_platforms(user_id, campaign_id, pending_scope)
+                    or campaign
+                )
+                campaign = (
+                    self._repo.update_campaign_summary_stats(
+                        user_id, campaign_id, {"pending_scope_platforms": None}
+                    )
+                    or campaign
+                )
+                scope_label = " + ".join(p.value for p in pending_scope)
+                emitted.append(
+                    await self._emit(
+                        user_id=user_id,
+                        campaign_id=campaign_id,
+                        role=MessageRole.AGENT,
+                        message_type=MessageType.AGENT_QUESTION,
+                        payload={
+                            "prompt": f"Switched campaign scope to {scope_label}.",
+                            "expected_fields": ["action"],
+                            "quick_replies": [f"Scan my {pending_scope[0].value.title()} posts"],
+                        },
+                    )
+                )
+                return emitted
+            if _NO_DECLINE_RE.match(text):
+                self._repo.update_campaign_summary_stats(
+                    user_id, campaign_id, {"pending_scope_platforms": None}
+                )
+                emitted.append(
+                    await self._emit(
+                        user_id=user_id,
+                        campaign_id=campaign_id,
+                        role=MessageRole.AGENT,
+                        message_type=MessageType.AGENT_QUESTION,
+                        payload={
+                            "prompt": "Okay, keeping the current campaign scope.",
+                            "expected_fields": ["action"],
+                            "quick_replies": [],
+                        },
+                    )
+                )
+                return emitted
+
         # 1. Small-talk / greetings branch ahead of platform extraction, vault checks, and scans
         if not is_sandbox_ack and _is_small_talk(text, handles=handles, urls=urls, emails=emails):
             reply = await self._reply_small_talk(
@@ -523,14 +585,52 @@ class ConversationService:
             else ([PlatformSlug(p) for p in campaign.target_platforms] or [PlatformSlug.TWITTER])
         )
         explicit_platforms = extract_platforms(text, [])
-        target_platforms = explicit_platforms or default_platforms
-
-        # Keep campaign's platform label aligned with the resolved platform of the request
-        if explicit_platforms and [p.value for p in explicit_platforms] != campaign.target_platforms:
+        if explicit_platforms:
+            # Track last-mentioned platform without mutating campaign.target_platforms on passing mentions
             campaign = (
-                self._repo.update_campaign_platforms(user_id, campaign_id, explicit_platforms)
+                self._repo.update_campaign_summary_stats(
+                    user_id, campaign_id, {"last_mentioned_platform": explicit_platforms[-1].value}
+                )
                 or campaign
             )
+        target_platforms = explicit_platforms or default_platforms
+
+        # Propose additive scope changes (e.g. "and twitter too") and wait for one-word "yes"
+        if explicit_platforms and _ADD_PLATFORM_RE.search(text) and not _ACTION_VERB_RE.search(text):
+            base_slugs = [
+                PlatformSlug(p)
+                for p in (campaign.target_platforms or [])
+                if p in PlatformSlug._value2member_map_
+            ]
+            last_plat_raw = stats.get("last_mentioned_platform")
+            if (
+                not base_slugs
+                and isinstance(last_plat_raw, str)
+                and last_plat_raw in PlatformSlug._value2member_map_
+            ):
+                base_slugs = [PlatformSlug(last_plat_raw)]
+            proposed = list(dict.fromkeys([*base_slugs, *explicit_platforms]))
+            if [p.value for p in proposed] != list(campaign.target_platforms or []):
+                self._repo.update_campaign_summary_stats(
+                    user_id,
+                    campaign_id,
+                    {"pending_scope_platforms": [p.value for p in proposed]},
+                )
+                scope_label = " + ".join(p.value for p in proposed)
+                emitted.append(
+                    await self._emit(
+                        user_id=user_id,
+                        campaign_id=campaign_id,
+                        role=MessageRole.AGENT,
+                        message_type=MessageType.AGENT_QUESTION,
+                        payload={
+                            "prompt": f"Switch to {scope_label}?",
+                            "expected_fields": ["scope_confirmation"],
+                            "quick_replies": ["Yes", "Keep current scope"],
+                        },
+                    )
+                )
+                return emitted
 
         # 2. Platform / privacy Q&A (RAG policy path) and clarify fallback
         intent = classify_message_intent(

@@ -270,6 +270,15 @@ class TerminatorRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def update_campaign_summary_stats(
+        self,
+        user_id: UUID,
+        campaign_id: UUID,
+        updates: dict[str, Any],
+    ) -> CampaignRead | None:
+        raise NotImplementedError
+
+    @abstractmethod
     def list_footprints(
         self, user_id: UUID, campaign_id: UUID | None = None
     ) -> list[FootprintRead]:
@@ -996,6 +1005,25 @@ class InMemoryRepository(TerminatorRepository):
         if campaign is None or not target_platforms:
             return None
         campaign.target_platforms = [p.value for p in target_platforms]
+        campaign.updated_at = datetime.now(UTC)
+        return campaign
+
+    def update_campaign_summary_stats(
+        self,
+        user_id: UUID,
+        campaign_id: UUID,
+        updates: dict[str, Any],
+    ) -> CampaignRead | None:
+        campaign = self.get_campaign(user_id, campaign_id)
+        if campaign is None:
+            return None
+        stats = dict(campaign.summary_stats or {})
+        for k, v in updates.items():
+            if v is None:
+                stats.pop(k, None)
+            else:
+                stats[k] = v
+        campaign.summary_stats = stats
         campaign.updated_at = datetime.now(UTC)
         return campaign
 
@@ -2245,6 +2273,30 @@ class SupabaseRepository(TerminatorRepository):
         resp = (
             self._client.table("erasure_campaigns")
             .update({"target_platforms": [p.value for p in target_platforms]})
+            .eq("id", str(campaign_id))
+            .eq("user_id", str(user_id))
+            .execute()
+        )
+        return CampaignRead(**resp.data[0]) if resp.data else None
+
+    def update_campaign_summary_stats(
+        self,
+        user_id: UUID,
+        campaign_id: UUID,
+        updates: dict[str, Any],
+    ) -> CampaignRead | None:
+        campaign = self.get_campaign(user_id, campaign_id)
+        if campaign is None:
+            return None
+        stats = dict(campaign.summary_stats or {})
+        for k, v in updates.items():
+            if v is None:
+                stats.pop(k, None)
+            else:
+                stats[k] = v
+        resp = (
+            self._client.table("erasure_campaigns")
+            .update({"summary_stats": stats})
             .eq("id", str(campaign_id))
             .eq("user_id", str(user_id))
             .execute()
