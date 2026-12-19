@@ -70,6 +70,7 @@ class _ConversationalFakePage:
         self.last_reachability_status: int | None = 204
         self.last_reachability_error: str | None = None
         self.visited_urls: list[str] = []
+        self.authenticated_handle: str | None = None
         self.items: list[DiscoveredItem] = [
             DiscoveredItem(
                 external_item_id="tw-conv-1",
@@ -78,9 +79,12 @@ class _ConversationalFakePage:
                 text_content="Old tweet sharing alex@example.com contact info @alex_privacy",
                 author_id="u_alex",
                 author_handle="alex_privacy",
-                metadata={"authenticated_session_owner": True},
             )
         ]
+
+    async def get_authenticated_handle(self, selector: str = "") -> str | None:
+        _ = selector
+        return self.authenticated_handle
 
     async def hydrate_session(self, cookies: list[dict], origins: list[dict]) -> None:
         _ = origins
@@ -331,6 +335,7 @@ def test_conversational_thread_vault_approval_and_replay_protection(monkeypatch)
     assert vault_resp.status_code == 201
 
     # 5. Re-run scan now that Vault login exists -> emits discovered_item_card & approval_card
+    fake_page.authenticated_handle = "alex_privacy"
     scan_resp = client.post(
         f"/api/v1/campaigns/{campaign_id}/messages",
         headers=headers_a,
@@ -509,7 +514,8 @@ def test_simulation_sandbox_conversational_flow_and_framework_comparison(monkeyp
         for m in first_scan.json()
     )
 
-    # Confirming with profile URL corroborates identity -> emits ApprovalCard
+    # Confirming with profile URL corroborates identity, but without an authenticated
+    # session handle match no ApprovalCard may be offered for deletion.
     corroborated = client.post(
         f"/api/v1/campaigns/{campaign_id}/messages",
         headers=headers,
@@ -517,16 +523,38 @@ def test_simulation_sandbox_conversational_flow_and_framework_comparison(monkeyp
     )
     assert corroborated.status_code == 200
     approvals = [m for m in corroborated.json() if m["message_type"] == "approval_card"]
-    assert len(approvals) == 1
-    approval = approvals[0]["payload"]
+    assert len(approvals) == 0
+
+    # Connect session vault with matching authenticated handle so execution passes ownership guard
+    from backend.api import deps
+    from backend.security.vault import encode_persistent_profile_state
+
+    repo = deps._get_in_memory_repo()
+    enc = TokenEncryptor(get_settings().token_encryption_key)
+    repo.upsert_session_vault(
+        user_id=user_id,
+        platform_slug=PlatformSlug.TWITTER,
+        encrypted_session_state=enc.encrypt(encode_persistent_profile_state("sim://twitter")),
+        session_expires_at=datetime.now(UTC) + timedelta(days=30),
+        profile_path="sim://twitter",
+    )
+    rescan = client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        headers=headers,
+        json={"text": "Confirm @sim_user https://x.com/sim_user on twitter"},
+    )
+    assert rescan.status_code == 200
+    approvals2 = [m for m in rescan.json() if m["message_type"] == "approval_card"]
+    assert len(approvals2) == 1
+    approval2 = approvals2[0]["payload"]
 
     approve_resp = client.post(
         "/api/v1/consents/approve-card",
         headers=headers,
         json={
             "campaign_id": campaign_id,
-            "confirm_token": approval["confirm_token"],
-            "footprint_ids": [i["footprint_id"] for i in approval["items"]],
+            "confirm_token": approval2["confirm_token"],
+            "footprint_ids": [i["footprint_id"] for i in approval2["items"]],
         },
     )
     assert approve_resp.status_code == 200
@@ -1646,6 +1674,7 @@ def test_run_mode_resolver_live_requires_all_three_and_logs_reason(monkeypatch, 
             "expires": (datetime.now(UTC) + timedelta(days=30)).timestamp(),
         }
     ]
+    fake_page.authenticated_handle = "real_owner"
     fake_page.items = [
         DiscoveredItem(
             external_item_id="ig-real-777",
@@ -1654,7 +1683,6 @@ def test_run_mode_resolver_live_requires_all_three_and_logs_reason(monkeypatch, 
             text_content="Real IG post by @real_owner contact real@example.com",
             author_id="real_ig_uid",
             author_handle="real_owner",
-            metadata={"authenticated_session_owner": True},
         )
     ]
 

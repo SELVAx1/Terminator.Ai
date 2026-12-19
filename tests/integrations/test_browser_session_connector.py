@@ -43,6 +43,11 @@ class MockBrowserPage:
         self.challenge_on_item_url: str | None = None
         self.block_on_item_url: str | None = None
         self.skip_confirm_dialog = False
+        self.authenticated_handle: str | None = "alex"
+
+    async def get_authenticated_handle(self, selector: str = "") -> str | None:
+        _ = selector
+        return self.authenticated_handle
 
     async def hydrate_session(self, cookies: list[dict], origins: list[dict]) -> None:
         _ = origins

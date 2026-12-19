@@ -28,4 +28,5 @@ REDDIT_SELECTORS = PlatformSelectorConfig(
     delete_menu_item='[role="menuitem"]:has-text("Delete")',
     confirm_delete_button='button:has-text("Delete")',
     deletion_confirmed_indicator='text="Post deleted"',
+    authenticated_handle_selector='a[href^="/user/"][slot="profile"], #USER_DROPDOWN_ID a[href^="/user/"]',
 )

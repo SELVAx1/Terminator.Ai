@@ -1,7 +1,9 @@
 """Unified BrowserSessionConnector replacing OAuth connectors across all platforms."""
 
 import asyncio
+import inspect
 import logging
+import weakref
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,7 @@ from backend.security.vault import (
     has_valid_session_cookie,
     is_platform_connected,
 )
+from backend.services.classification_service import canonicalize_handle
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +77,8 @@ class BrowserSessionConnector(SocialConnector):
         self._sessions = session_manager
         self._public_transport = public_transport
         self._pause = pause_func or asyncio.sleep
+        self._session_handles: dict[tuple[UUID, str], tuple[Any, str | None]] = {}
+        self._logged_missing_handle: set[tuple[UUID, str]] = set()
 
     def get_capabilities(self) -> ConnectorCapabilities:
         return ConnectorCapabilities(
@@ -419,6 +424,45 @@ class BrowserSessionConnector(SocialConnector):
             return await page.extract_profile_items(username=username, profile_url=profile_url)
         return []
 
+    async def _resolve_authenticated_handle(self, user_id: UUID, page: Any) -> str | None:
+        """Read and cache the logged-in account handle once per active session."""
+        key = (user_id, self.slug)
+        cached = self._session_handles.get(key)
+        if cached is not None:
+            cached_ref, cached_handle = cached
+            if cached_ref is not None and cached_ref() is page:
+                return cached_handle
+
+        raw_handle: str | None = None
+        if hasattr(page, "get_authenticated_handle"):
+            fn = page.get_authenticated_handle
+            try:
+                sig = inspect.signature(fn)
+                if len(sig.parameters) >= 1:
+                    raw_handle = await fn(self.selectors.authenticated_handle_selector)
+                else:
+                    raw_handle = await fn()
+            except (RuntimeError, TimeoutError, ValueError, OSError, TypeError):
+                raw_handle = None
+
+        handle = canonicalize_handle(raw_handle, self.platform_slug)
+        if handle is None and key not in self._logged_missing_handle:
+            self._logged_missing_handle.add(key)
+            logger.warning(
+                "Could not read authenticated handle for platform=%s user_id=%s; "
+                "feed items will require manual review.",
+                self.slug,
+                user_id,
+            )
+
+        try:
+            page_ref: Any = weakref.ref(page)
+        except TypeError:
+            page_ref = None
+        if page_ref is not None:
+            self._session_handles[key] = (page_ref, handle)
+        return handle
+
     async def discover_content(
         self,
         *,
@@ -438,10 +482,17 @@ class BrowserSessionConnector(SocialConnector):
             )
 
         if hasattr(page, "extract_feed_items"):
+            logged_in_handle = await self._resolve_authenticated_handle(user_id, page)
             items = await page.extract_feed_items(max_items=max_items)
             return [
                 item.model_copy(
-                    update={"metadata": {**item.metadata, "authenticated_session_owner": True}}
+                    update={
+                        "metadata": {
+                            **item.metadata,
+                            "from_authenticated_feed": True,
+                            "authenticated_session_handle": logged_in_handle,
+                        }
+                    }
                 )
                 for item in items
             ]

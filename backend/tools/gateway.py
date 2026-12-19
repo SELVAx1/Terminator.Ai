@@ -171,6 +171,7 @@ class ToolGateway:
             priority_order=connector.priority_order,
             simulated_items=sim_items,
             support_delete=True,
+            authenticated_handle=handle,
         )
         self._sim_connectors[cache_key] = sim_connector
         return sim_connector
@@ -448,6 +449,7 @@ class ToolGateway:
             identity_profiles=profiles,
             vault_accounts=vault_accounts,
             platform_id=fp.platform_id,
+            platform=plat_slug,
         )
         updated = self._repo.update_footprint_fields(
             user_id,
@@ -664,12 +666,23 @@ class ToolGateway:
             )
             raise ConsentViolationError("Valid consent record is required.")
 
+        evidence_rows = self._repo.list_footprint_evidence(
+            user_id, footprint_id, evidence_type="identity_signal"
+        )
+        identity_signals: list[str] = []
+        if evidence_rows:
+            latest_payload = evidence_rows[-1].get("evidence_payload") or {}
+            raw_signals = latest_payload.get("signals")
+            if isinstance(raw_signals, list):
+                identity_signals = [str(s) for s in raw_signals]
+
         try:
             validate_content_removal_authorization(
                 user_id=user_id,
                 campaign_id=campaign_id,
                 footprint=fp,
                 consent=consent,
+                identity_signals=identity_signals,
             )
         except ConsentViolationError as exc:
             self._audit(

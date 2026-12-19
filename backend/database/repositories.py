@@ -315,6 +315,16 @@ class TerminatorRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def list_footprint_evidence(
+        self,
+        user_id: UUID,
+        footprint_id: UUID,
+        *,
+        evidence_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    @abstractmethod
     def grant_consent(
         self,
         user_id: UUID,
@@ -906,6 +916,21 @@ class InMemoryRepository(TerminatorRepository):
                 "collected_at": datetime.now(UTC).isoformat(),
             }
         )
+
+    def list_footprint_evidence(
+        self,
+        user_id: UUID,
+        footprint_id: UUID,
+        *,
+        evidence_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in self.footprint_evidence
+            if row.get("user_id") == str(user_id)
+            and row.get("footprint_id") == str(footprint_id)
+            and (evidence_type is None or row.get("evidence_type") == evidence_type)
+        ]
 
     def grant_consent(
         self,
@@ -1762,6 +1787,24 @@ class SupabaseRepository(TerminatorRepository):
                 "sha256_digest": sha256_digest,
             }
         ).execute()
+
+    def list_footprint_evidence(
+        self,
+        user_id: UUID,
+        footprint_id: UUID,
+        *,
+        evidence_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        q = (
+            self._client.table("footprint_evidence")
+            .select("*")
+            .eq("user_id", str(user_id))
+            .eq("footprint_id", str(footprint_id))
+        )
+        if evidence_type is not None:
+            q = q.eq("evidence_type", evidence_type)
+        resp = q.order("collected_at").execute()
+        return list(resp.data or [])
 
     def grant_consent(
         self,

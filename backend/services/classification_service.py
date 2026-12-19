@@ -1,6 +1,7 @@
 """Deterministic PII classification, identity matching, and duplicate detection."""
 
 import re
+from urllib.parse import parse_qs, urlparse
 from uuid import UUID
 
 from backend.integrations.social_media.base import DiscoveredItem
@@ -10,9 +11,69 @@ from backend.schemas.domain import (
     IdentityProfileRead,
     MatchClassification,
     PIICategory,
+    PlatformSlug,
     VaultAccountStatusRead,
 )
 from backend.security.encryption import hash_identifier, sha256_text
+
+_RESERVED_PATHS_BY_PLATFORM: dict[str, frozenset[str]] = {
+    "twitter": frozenset(
+        {"home", "explore", "i", "search", "notifications", "messages", "settings", "compose", "login"}
+    ),
+    "instagram": frozenset(
+        {"p", "reel", "reels", "stories", "explore", "accounts", "direct", "login"}
+    ),
+    "facebook": frozenset(
+        {"watch", "groups", "events", "marketplace", "pages", "login", "checkpoint", "sharer"}
+    ),
+    "reddit": frozenset({"r", "comments", "login", "register", "settings", "message"}),
+}
+_DEFAULT_RESERVED_PATHS = frozenset(
+    set().union(*_RESERVED_PATHS_BY_PLATFORM.values())
+)
+
+
+def canonicalize_handle(
+    value: str | None, platform: PlatformSlug | str | None = None
+) -> str | None:
+    """Canonicalize a bare handle or profile URL per platform for exact ownership matching."""
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+
+    plat_key = platform.value if isinstance(platform, PlatformSlug) else (str(platform).lower() if platform else "")
+    reserved = _RESERVED_PATHS_BY_PLATFORM.get(plat_key, _DEFAULT_RESERVED_PATHS)
+
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        path = parsed.path.strip("/")
+        if not path:
+            return None
+        parts = [p for p in path.split("/") if p]
+        if plat_key == "facebook" and parts[0].lower() == "profile.php":
+            fb_id = parse_qs(parsed.query).get("id", [""])[0].strip()
+            return f"id={fb_id.lower()}" if fb_id else None
+        if parts[0].lower() in ("user", "u") and len(parts) > 1:
+            candidate = parts[1]
+        elif parts[0].lower() in reserved:
+            return None
+        else:
+            candidate = parts[0]
+    else:
+        candidate = raw.strip("/")
+        lower = candidate.lower()
+        if lower.startswith("user/"):
+            candidate = candidate[5:]
+        elif lower.startswith("u/"):
+            candidate = candidate[2:]
+        candidate = candidate.lstrip("@").strip("/")
+        if "/" in candidate or not candidate or candidate.lower() in reserved:
+            return None
+
+    normalized = candidate.lstrip("@").strip("/").lower()
+    return normalized or None
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PHONE_RE = re.compile(r"\b(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}\b")
@@ -65,22 +126,48 @@ def match_user_identity(
     identity_profiles: list[IdentityProfileRead],
     vault_accounts: list[VaultAccountStatusRead],
     platform_id: UUID,
+    platform: PlatformSlug | str | None = None,
 ) -> tuple[MatchClassification, float, list[str]]:
     """Compute conservative identity confidence score and match label.
 
-    Safety rule: A username match alone MUST NEVER exceed 0.45 or yield confirmed_match.
+    Safety rules:
+    - Feed ownership requires an exact canonical handle match against the authenticated session handle.
+    - A mismatched handle is positive evidence against ownership (0.15, author_handle_mismatch).
+    - A missing author or session handle is unknown risk (0.40, author_handle_missing / authenticated_handle_missing).
+    - A username match alone MUST NEVER exceed 0.45 or yield confirmed_match.
     """
     signals: list[str] = []
 
-    # 1. Authoritative authenticated browser-session ownership check
+    # 1. Exact canonical handle ownership check (never trust bare authenticated_session_owner boolean)
     has_active_vault = any(
         v.platform_id == platform_id and v.status == "active" for v in vault_accounts
     )
-    if has_active_vault and item.metadata.get("authenticated_session_owner") is True:
-        signals.append("authenticated_browser_session_owner")
-        return MatchClassification.CONFIRMED_MATCH, 0.98, signals
+    from_feed = (
+        item.metadata.get("from_authenticated_feed") is True
+        or "authenticated_session_handle" in item.metadata
+    )
+    session_handle = canonicalize_handle(
+        item.metadata.get("authenticated_session_handle"), platform
+    )
+    item_handle = canonicalize_handle(item.author_handle, platform)
 
-    handle = (item.author_handle or "").lstrip("@").lower()
+    if session_handle and item_handle:
+        if has_active_vault and item_handle == session_handle:
+            signals.append("authenticated_handle_match")
+            return MatchClassification.CONFIRMED_MATCH, 0.98, signals
+        if item_handle != session_handle:
+            signals.append("author_handle_mismatch")
+            return MatchClassification.REQUIRES_USER_REVIEW, 0.15, signals
+
+    if has_active_vault and from_feed:
+        if not session_handle:
+            signals.append("authenticated_handle_missing")
+            return MatchClassification.REQUIRES_USER_REVIEW, 0.40, signals
+        if not item_handle:
+            signals.append("author_handle_missing")
+            return MatchClassification.REQUIRES_USER_REVIEW, 0.40, signals
+
+    handle = item_handle or (item.author_handle or "").lstrip("@").lower()
     url = (item.source_url or "").lower()
     text_lower = (item.text_content or "").lower()
     author_name = str(item.metadata.get("author_name", "")).lower()

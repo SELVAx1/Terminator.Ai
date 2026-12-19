@@ -48,7 +48,14 @@ async def _run_scenario(framework_name: str):
         ),
     ]
     registry = SocialConnectorRegistry()
-    registry.register(SimulatedSocialConnector(PlatformSlug.TWITTER, 1, simulated_items=sim_items))
+    registry.register(
+        SimulatedSocialConnector(
+            PlatformSlug.TWITTER,
+            1,
+            simulated_items=sim_items,
+            authenticated_handle="alex",
+        )
+    )
     gateway = ToolGateway(repo=repo, connectors=registry)
 
     repo.create_identity_profile(

@@ -39,7 +39,14 @@ async def test_google_adk_runner_executes_six_agents_and_verifies_removal():
         )
     ]
     registry = SocialConnectorRegistry()
-    registry.register(SimulatedSocialConnector(PlatformSlug.TWITTER, 1, simulated_items=sim_items))
+    registry.register(
+        SimulatedSocialConnector(
+            PlatformSlug.TWITTER,
+            1,
+            simulated_items=sim_items,
+            authenticated_handle="alex",
+        )
+    )
     gateway = ToolGateway(repo=repo, connectors=registry)
 
     repo.create_identity_profile(

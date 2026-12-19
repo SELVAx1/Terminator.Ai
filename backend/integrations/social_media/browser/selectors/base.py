@@ -49,3 +49,4 @@ class PlatformSelectorConfig:
     )
     # Fixed client-side rate limit between destructive mutations; not a timing heuristic.
     rate_limit_interval_seconds: float = MUTATION_RATE_LIMIT_INTERVAL_SECONDS
+    authenticated_handle_selector: str = ""

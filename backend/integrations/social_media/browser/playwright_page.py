@@ -468,6 +468,37 @@ class PlaywrightBrowserPage:
         except _BROWSER_SAFE_ERRORS:
             return None
 
+    async def get_authenticated_handle(self, selector: str = "") -> str | None:
+        """Read the logged-in account handle or profile URL from the authenticated page DOM."""
+        if not selector:
+            return None
+
+        async def _do() -> str | None:
+            page = await self._ensure_page_inner()
+            for candidate in _split_selectors(selector):
+                with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+                    loc = page.locator(candidate).first
+                    if await loc.count() == 0:
+                        continue
+                    href = await loc.get_attribute("href")
+                    if href:
+                        return href if href.startswith("http") else f"{urlparse(page.url).scheme}://{urlparse(page.url).netloc}{href}"
+                    inner_link = loc.locator("a[href]").first
+                    if await inner_link.count() > 0:
+                        inner_href = await inner_link.get_attribute("href")
+                        if inner_href:
+                            return (
+                                inner_href
+                                if inner_href.startswith("http")
+                                else f"{urlparse(page.url).scheme}://{urlparse(page.url).netloc}{inner_href}"
+                            )
+            return None
+
+        try:
+            return await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS:
+            return None
+
     async def extract_feed_items(self, max_items: int = 50) -> list[DiscoveredItem]:
         script = """
         (limit) => {
@@ -483,8 +514,20 @@ class PlaywrightBrowserPage:
                 const absUrl = rawHref.startsWith('http')
                     ? rawHref
                     : (rawHref ? origin + rawHref : window.location.href);
+                let authorHandle = el.getAttribute('author') || '';
+                if (!authorHandle) {
+                    const authorLinks = Array.from(el.querySelectorAll('a[href]'))
+                        .map((a) => a.getAttribute('href') || '')
+                        .filter((h) => {
+                            if (!h || h.startsWith('#') || h.startsWith('javascript:')) return false;
+                            if (/\\/(status|p|reel|reels|posts|comments|explore|home|i|accounts|direct|login|r)\\//.test(h)) return false;
+                            return /^\\/(user\\/|u\\/)?[A-Za-z0-9._-]+\\/?$/.test(h) || /^https?:\\/\\/[^/]+\\/(user\\/|u\\/)?[A-Za-z0-9._-]+\\/?$/.test(h);
+                        });
+                    authorHandle = authorLinks[0] || '';
+                }
                 return {
                     source_url: absUrl,
+                    author_handle: authorHandle || null,
                     text: (el.innerText || '').trim().slice(0, 800),
                 };
             });
@@ -507,13 +550,19 @@ class PlaywrightBrowserPage:
             if not src or src in seen_urls:
                 continue
             seen_urls.add(src)
+            raw_author = row.get("author_handle")
+            author_handle = (
+                _derive_handle(str(raw_author))
+                if isinstance(raw_author, str) and raw_author.startswith(("http://", "https://", "/"))
+                else (str(raw_author).lstrip("@") if raw_author else _derive_handle(src))
+            )
             results.append(
                 DiscoveredItem(
                     external_item_id=_derive_item_id(src),
                     content_type=ContentType.POST,
                     source_url=src,
                     text_content=str(row.get("text") or src),
-                    author_handle=_derive_handle(src),
+                    author_handle=author_handle,
                     metadata={"extracted_via": "playwright"},
                 )
             )

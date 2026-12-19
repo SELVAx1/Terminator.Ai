@@ -34,4 +34,5 @@ INSTAGRAM_SELECTORS = PlatformSelectorConfig(
     delete_menu_item='button:has-text("Delete")',
     confirm_delete_button='button:has-text("Delete")',
     deletion_confirmed_indicator='text="Post deleted"',
+    authenticated_handle_selector='nav a[href^="/"]:has(img[alt*="profile picture" i]), header a[href^="/"]:has(img)',
 )

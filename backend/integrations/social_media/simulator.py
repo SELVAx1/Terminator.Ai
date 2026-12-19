@@ -22,6 +22,7 @@ class SimulatedSocialConnector(SocialConnector):
         priority_order: int,
         simulated_items: list[DiscoveredItem] | None = None,
         support_delete: bool = True,
+        authenticated_handle: str | None = None,
     ) -> None:
         self.platform_slug = platform_slug
         self.slug = platform_slug.value
@@ -29,6 +30,7 @@ class SimulatedSocialConnector(SocialConnector):
         self._items = simulated_items or []
         self._deleted_ids: set[str] = set()
         self._support_delete = support_delete
+        self._authenticated_handle = authenticated_handle
 
     def get_capabilities(self) -> ConnectorCapabilities:
         return ConnectorCapabilities(
@@ -78,9 +80,19 @@ class SimulatedSocialConnector(SocialConnector):
         user_id: UUID,
         max_items: int = 50,
     ) -> list[DiscoveredItem]:
+        handle = self._authenticated_handle or next(
+            (i.author_handle for i in self._items if i.content_type == ContentType.PROFILE and i.author_handle),
+            None,
+        )
         return [
             item.model_copy(
-                update={"metadata": {**item.metadata, "authenticated_session_owner": True}}
+                update={
+                    "metadata": {
+                        **item.metadata,
+                        "from_authenticated_feed": True,
+                        "authenticated_session_handle": handle,
+                    }
+                }
             )
             for item in self._items
             if item.content_type != ContentType.PROFILE

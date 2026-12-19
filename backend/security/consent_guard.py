@@ -35,6 +35,7 @@ def validate_content_removal_authorization(
     campaign_id: UUID,
     footprint: FootprintRead,
     consent: ConsentRead,
+    identity_signals: list[str] | None = None,
     now: datetime | None = None,
 ) -> None:
     """Enforce deterministic rules before executing any content removal."""
@@ -51,17 +52,15 @@ def validate_content_removal_authorization(
     if str(footprint.id) not in allowed_ids:
         raise ConsentViolationError("Target footprint is not included in the approved consent scope.")
 
-    explicitly_approved_possible = str(footprint.id) in {
-        str(fid) for fid in consent.target_scope.get("user_verified_footprint_ids", [])
-    }
     if footprint.match_classification == MatchClassification.FALSE_POSITIVE:
         raise ConsentViolationError("Cannot delete content classified as false_positive.")
-    if (
-        footprint.match_classification != MatchClassification.CONFIRMED_MATCH
-        and not explicitly_approved_possible
-    ):
+    if footprint.match_classification != MatchClassification.CONFIRMED_MATCH:
         raise ConsentViolationError(
-            "Content removal requires confirmed_match or explicit user verification override."
+            "Content removal requires confirmed_match from an exact handle match."
+        )
+    if "authenticated_handle_match" not in set(identity_signals or []):
+        raise ConsentViolationError(
+            "Content removal refused: footprint lacks authenticated_handle_match ownership proof."
         )
 
 

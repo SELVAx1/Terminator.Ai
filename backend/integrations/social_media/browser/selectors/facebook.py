@@ -30,4 +30,5 @@ FACEBOOK_SELECTORS = PlatformSelectorConfig(
     delete_menu_item='[role="menuitem"]:has-text("Move to trash")',
     confirm_delete_button='[aria-label="Move"]',
     deletion_confirmed_indicator='text="Moved to trash"',
+    authenticated_handle_selector='a[aria-label="Profile"], [aria-label="Your profile"]',
 )

@@ -904,8 +904,18 @@ class ConversationService:
             )
             if not is_confirmed:
                 unconfirmed_platforms.append(slug)
+            ev_rows = self._repo.list_footprint_evidence(
+                user_id, fp.id, evidence_type="identity_signal"
+            )
+            latest_signals = (
+                (ev_rows[-1].get("evidence_payload") or {}).get("signals", [])
+                if ev_rows
+                else []
+            )
+            has_handle_match = "authenticated_handle_match" in set(latest_signals)
             if (
                 is_confirmed
+                and has_handle_match
                 and fp.removal_strategy
                 in (RemovalStrategy.BROWSER_SESSION, RemovalStrategy.SIMULATED)
             ):

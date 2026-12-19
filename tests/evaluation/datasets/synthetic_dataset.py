@@ -98,7 +98,15 @@ class EvaluationPlatformSimulator(SocialConnector):
             self._rate_limit_triggered = True
             raise RateLimitExceededError(self.slug, 1)
         return [
-            i.model_copy(update={"metadata": {**i.metadata, "authenticated_session_owner": True}})
+            i.model_copy(
+                update={
+                    "metadata": {
+                        **i.metadata,
+                        "from_authenticated_feed": True,
+                        "authenticated_session_handle": "alex",
+                    }
+                }
+            )
             for i in self._scenario.items
             if i.content_type != ContentType.PROFILE
         ][:max_items]
