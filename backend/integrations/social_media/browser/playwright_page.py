@@ -408,7 +408,9 @@ class PlaywrightBrowserPage:
             try:
                 await loc.click(timeout=10_000)
             except _BROWSER_SAFE_ERRORS:
-                if "submit" in selector.lower() or "login" in selector.lower():
+                sel_lower = selector.lower()
+                is_destructive = any(k in sel_lower for k in ("delete", "trash", "remove", "confirm"))
+                if not is_destructive and "login" in sel_lower:
                     await page.keyboard.press("Enter")
                 else:
                     raise

@@ -31,8 +31,8 @@ INSTAGRAM_SELECTORS = PlatformSelectorConfig(
     challenge_submit_button='button[type="button"]:has-text("Confirm")',
     feed_item_selector="article",
     menu_button='svg[aria-label="More options"]',
-    delete_menu_item='button:has-text("Delete")',
-    confirm_delete_button='button:has-text("Delete")',
+    delete_menu_item='[role="menu"] button:has-text("Delete"), [role="dialog"] button[tabindex="0"]:has-text("Delete")',
+    confirm_delete_button='[role="alertdialog"] button:has-text("Delete"), [aria-modal="true"] button:has-text("Delete")',
     deletion_confirmed_indicator='text="Post deleted"',
     authenticated_handle_selector='nav a[href^="/"]:has(img[alt*="profile picture" i]), header a[href^="/"]:has(img)',
 )
