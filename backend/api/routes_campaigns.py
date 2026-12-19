@@ -83,7 +83,7 @@ async def compare_frameworks(
     repo: TerminatorRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ):
-    """Run and return side-by-side Google ADK vs Azure AI Foundry execution comparison."""
+    """Return simulated single-pipeline telemetry and advisory provider adapter details."""
     return await build_framework_comparison_report(
         repo=repo,
         settings=settings,

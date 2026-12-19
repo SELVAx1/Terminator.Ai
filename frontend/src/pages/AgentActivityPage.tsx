@@ -73,26 +73,32 @@ export const AgentActivityPage: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-white">
-            Agent Activity &amp; ADK vs Azure Comparison
+            Adapter Activity &amp; Execution Logs
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Execution traces across the 6 specialized agents and side-by-side framework
-            differences on the identical ToolGateway pipeline.
+            One shared deterministic pipeline (<span className="font-mono">SharedAgentToolSet</span>)
+            with two advisory provider adapters. No side-by-side SDK benchmark is fabricated inside
+            the live product.
           </p>
         </div>
         <span className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 font-mono text-xs text-emerald-300">
-          Active Runner: {framework}
+          Active Adapter: {framework}
         </span>
       </div>
 
-      {/* ADK vs Azure Foundry Side-by-Side Comparison */}
+      {/* Shared Pipeline Advisory Provider Summaries (never a side-by-side SDK comparison table) */}
       <div className="rounded-xl border border-indigo-500/30 bg-slate-900/80 p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <GitCompareArrows className="h-4 w-4 text-indigo-400" />
             <h2 className="text-base font-semibold text-white">
-              Google ADK vs Microsoft Azure AI Foundry
+              Shared Pipeline · Advisory Provider Adapters
             </h2>
+            {comparison?.simulated !== false && (
+              <span className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+                Simulated
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -101,71 +107,45 @@ export const AgentActivityPage: React.FC<{
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-indigo-300 hover:border-indigo-500/50 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loadingCompare ? "animate-spin" : ""}`} />
-            {loadingCompare ? "Benchmarking..." : "Re-run Side-by-Side Comparison"}
+            {loadingCompare ? "Refreshing..." : "Refresh Adapter Summaries"}
           </button>
         </div>
 
+        {comparison?.comparison_note && (
+          <p className="mt-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-slate-400">
+            {comparison.comparison_note}
+          </p>
+        )}
+
         {adk && foundry ? (
-          <div className="mt-4 overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400">
-                  <th className="py-2 pr-4 font-medium">Dimension</th>
-                  <th className="py-2 pr-4 font-semibold text-emerald-300">Google ADK</th>
-                  <th className="py-2 font-semibold text-indigo-300">Azure AI Foundry</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70 text-slate-200">
-                <tr>
-                  <td className="py-2 pr-4 text-slate-400">Orchestrator</td>
-                  <td className="py-2 pr-4 font-mono">{adk.orchestrator}</td>
-                  <td className="py-2 font-mono">{foundry.orchestrator}</td>
-                </tr>
-                <tr>
-                  <td className="py-2 pr-4 text-slate-400">Model / Deployment</td>
-                  <td className="py-2 pr-4 font-mono">{adk.model_or_deployment}</td>
-                  <td className="py-2 font-mono">{foundry.model_or_deployment}</td>
-                </tr>
-                <tr>
-                  <td className="py-2 pr-4 text-slate-400">Tool Adapter</td>
-                  <td className="py-2 pr-4 font-mono">{adk.tool_adapter}</td>
-                  <td className="py-2 font-mono">{foundry.tool_adapter}</td>
-                </tr>
-                <tr>
-                  <td className="py-2 pr-4 text-slate-400">Telemetry Hook</td>
-                  <td className="py-2 pr-4 font-mono">{adk.telemetry_hook}</td>
-                  <td className="py-2 font-mono">{foundry.telemetry_hook}</td>
-                </tr>
-                <tr>
-                  <td className="py-2 pr-4 text-slate-400">Parity Run Latency</td>
-                  <td className="py-2 pr-4">{adk.latency_ms} ms</td>
-                  <td className="py-2">{foundry.latency_ms} ms</td>
-                </tr>
-                <tr>
-                  <td className="py-2 pr-4 text-slate-400">Stages Logged</td>
-                  <td className="py-2 pr-4">
-                    {adk.agent_tasks_logged} ({adk.unique_agents_observed} agents)
-                  </td>
-                  <td className="py-2">
-                    {foundry.agent_tasks_logged} ({foundry.unique_agents_observed} agents)
-                  </td>
-                </tr>
-                <tr>
-                  <td className="py-2 pr-4 text-slate-400">Confirmed Removals / False Claims</td>
-                  <td className="py-2 pr-4 text-emerald-400">
-                    {adk.confirmed_removals} removed · {adk.false_deletion_claims} false claims
-                  </td>
-                  <td className="py-2 text-emerald-400">
-                    {foundry.confirmed_removals} removed · {foundry.false_deletion_claims}{" "}
-                    false claims
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+          <div className="mt-4 space-y-3">
+            {[
+              { title: "Google ADK Adapter (Advisory)", data: adk, accent: "border-emerald-500/30" },
+              { title: "Azure AI Foundry Adapter (Advisory)", data: foundry, accent: "border-indigo-500/30" },
+            ].map(({ title, data, accent }) => (
+              <div
+                key={title}
+                className={`rounded-lg border ${accent} bg-slate-950/60 p-4 text-xs text-slate-200`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-white">{title}</span>
+                  <span className="font-mono text-[11px] text-slate-400">
+                    pipeline: SharedAgentToolSet · adapter: {data.model_or_deployment}
+                  </span>
+                </div>
+                <p className="mt-2 text-slate-300">{data.summary}</p>
+                <div className="mt-2 flex flex-wrap gap-3 font-mono text-[11px] text-slate-400">
+                  <span>orchestrator={data.orchestrator}</span>
+                  <span>tool_adapter={data.tool_adapter}</span>
+                  <span>hook={data.telemetry_hook}</span>
+                  <span>tasks={data.agent_tasks_logged}</span>
+                </div>
+              </div>
+            ))}
           </div>
         ) : (
           <p className="mt-3 text-xs text-slate-400">
-            Loading side-by-side comparison benchmark...
+            Loading simulated adapter summaries...
           </p>
         )}
       </div>

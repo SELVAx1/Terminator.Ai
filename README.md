@@ -178,7 +178,7 @@ Open **`http://localhost:5173`** in your browser.
 ### Simulation Sandbox Mode (Default, Safe Dry-Run)
 1. Keep **Simulation Sandbox Mode** checked in the left sidebar.
 2. Start a conversation or ask a question (e.g., `"How does Instagram deletion work?"`, `"Scan my Twitter @demo_user"`, or `"delete my instagram posts"`).
-3. Acknowledge the demo sandbox prompt if shown, review discovered demo footprints, and test **Approve Removal** and **ADK vs Azure & Logs** without touching any real social account.
+3. Acknowledge the demo sandbox prompt if shown, review discovered demo footprints, and test **Approve Removal** and **Adapter Activity & Logs** without touching any real social account.
 
 ### Live Browser Mode (Developer's Own Account)
 1. Click **Platform Session Vault** (bottom-left of the sidebar), select a platform, accept consent, and click **Connect** to open Chrome on an isolated persistent profile directory (`%LOCALAPPDATA%/Terminator/profiles/<user_id>/<platform>` on Windows, `~/.local/share/Terminator/profiles/<user_id>/<platform>` elsewhere).
@@ -196,7 +196,7 @@ Open **`http://localhost:5173`** in your browser.
 # Python linter
 .\.venv\Scripts\ruff.exe check backend agents workers knowledge_base tests
 
-# Full backend + integration + ADK vs Foundry evaluation suite
+# Full backend + integration + evaluation suite
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Frontend TypeScript check + production build
@@ -212,4 +212,4 @@ npm run build
 - **Explicit Consent Gate:** Chat messages cannot authorize deletions; removals require clicking the single-use `confirm_token` button scoped to exact `footprint_ids`.
 - **No Retries on Mutations & Block Cooldowns:** Failed deletions are recorded once and skipped (`0` mutation retries). Platform blocks halt remaining actions under an escalating cooldown (`24h` → `72h` → `7d`).
 - **Automated Access Limits:** Automated browser interaction may conflict with platform Terms of Service and trigger CAPTCHAs or checkpoints; live mode is off by default and intended only for testing on your own account. No CAPTCHA solving, stealth patches, randomized human-mimicry delays, or proxy rotation exist anywhere in this codebase.
-- **Framework Comparison Scope:** The evaluated Google ADK vs. Microsoft Azure AI Foundry benchmark runs deterministically in simulation without touching live platforms.
+- **Pipeline & Adapter Architecture:** The product runs **one shared deterministic pipeline** (`SharedAgentToolSet`) with two advisory provider adapters (`google_adk` and `azure_foundry`). In-app adapter summaries are explicitly marked `simulated: true` and are not independent SDK benchmarks. Separate SDK-native benchmark results belong in the project report (e.g., the standalone Dec 13 triage benchmark on `gemini-3.1-flash-lite`, 30 tickets × 2 sequential repeats on a free tier: p95 6.5s vs 10.1s, wall 162s vs 197s, cold start 723ms vs 424ms, 89.7% pass both sides, 84 vs 50 LOC — noting the T20/T23 escalation/tool-scoring caveat, T29 as a genuine miss, and that 30 sequential cases cannot resolve a ~4% gap).

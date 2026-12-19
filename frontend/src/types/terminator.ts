@@ -230,6 +230,11 @@ export interface FrameworkBenchmarkMetrics {
 }
 
 export interface FrameworkComparisonReport {
+  simulated?: boolean;
+  execution_architecture?: string;
+  sdk_independent_execution?: boolean;
+  comparison_mode?: string;
+  comparison_note?: string;
   active_framework: AgentFramework;
   campaign_execution?: {
     active_framework: AgentFramework;

@@ -173,7 +173,7 @@ export const VerificationResultCard: React.FC<VerificationResultCardProps> = ({
             onClick={onCompareFrameworks}
             className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-300 hover:text-indigo-200"
           >
-            <GitCompareArrows className="h-3.5 w-3.5" /> Compare ADK vs Azure
+            <GitCompareArrows className="h-3.5 w-3.5" /> Provider Adapter Details
           </button>
         )}
         <button

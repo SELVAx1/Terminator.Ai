@@ -424,7 +424,7 @@ export const CampaignConversationPage: React.FC<CampaignConversationPageProps> =
               onClick={() => setDrawerTab("activity")}
               className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:border-indigo-400 hover:text-white"
             >
-              <Activity className="h-3.5 w-3.5 text-indigo-400" /> ADK vs Azure &amp; Logs
+              <Activity className="h-3.5 w-3.5 text-indigo-400" /> Adapter Activity &amp; Logs
             </button>
           </div>
         </header>

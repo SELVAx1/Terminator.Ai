@@ -98,6 +98,7 @@ class FoundryOrchestrator:
         orch_latency = max(1, int((time.perf_counter() - t0) * 1000))
         orch_stage = AgentStageResult(
             agent_name="orchestrator",
+            metadata={"execution_architecture": "shared_pipeline_with_provider_adapter"},
             input_tokens=advisory.input_tokens,
             output_tokens=advisory.output_tokens,
             latency_ms=orch_latency,

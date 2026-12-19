@@ -350,9 +350,9 @@ class ConversationService:
                 )
             elif any(w in lower for w in ("adk", "azure", "foundry", "framework", "compare")):
                 reply_text = (
-                    f"Terminator is currently running on {fw_val} ({model_name}), sharing the exact same "
-                    "ToolGateway, Vault, and verification guards with Azure AI Foundry / Google ADK. "
-                    "Click 'ADK vs Azure & Logs' in the top bar anytime to run an offline simulated comparison."
+                    f"Terminator runs one shared deterministic pipeline (ToolGateway, Vault, and verification guards) "
+                    f"with advisory provider adapters (currently {fw_val} / {model_name}). "
+                    "Open 'Adapter Activity & Logs' in the top bar to inspect simulated adapter summaries."
                 )
             elif rag_snippets:
                 clean_excerpt = re.sub(

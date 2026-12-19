@@ -1,4 +1,4 @@
-"""Framework telemetry recording and side-by-side Google ADK vs Azure AI Foundry comparison."""
+"""Shared-pipeline telemetry recording and provider adapter summary report (simulated)."""
 
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,7 +15,6 @@ from backend.schemas.domain import (
     AgentFramework,
     CampaignCreate,
     ConsentActionType,
-    ConsentGrantRequest,
     ContentType,
     IdentityProfileCreate,
     PlatformSlug,
@@ -124,7 +123,12 @@ async def _run_parity_benchmark(
     ]
     registry = SocialConnectorRegistry()
     registry.register(
-        SimulatedSocialConnector(PlatformSlug.TWITTER, 1, simulated_items=sim_items)
+        SimulatedSocialConnector(
+            PlatformSlug.TWITTER,
+            1,
+            simulated_items=sim_items,
+            authenticated_handle="alex_eval",
+        )
     )
     gateway = ToolGateway(repo=eval_repo, connectors=registry)
 
@@ -145,17 +149,27 @@ async def _run_parity_benchmark(
     # Phase 1: Discovery -> Classification -> Planning
     await runner.run(str(uid), str(campaign.id), "Benchmark discovery and plan")
 
-    # Phase 2: Grant consent only for confirmed match -> Execute -> Verify
+    # Phase 2: Bind consent to a server-issued approval card -> Execute -> Verify
     fps = eval_repo.list_footprints(uid, campaign_id=campaign.id)
     confirmed_ids = [f.id for f in fps if f.match_classification.value == "confirmed_match"]
-    eval_repo.grant_consent(
-        uid,
-        ConsentGrantRequest(
+    if confirmed_ids:
+        from datetime import UTC, datetime, timedelta
+
+        card_id = eval_repo.create_approval_token(
+            user_id=uid,
+            campaign_id=campaign.id,
+            raw_token=f"cmp-{uuid4().hex}",
+            footprint_ids=confirmed_ids,
+            expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            action_type=ConsentActionType.CONTENT_REMOVAL.value,
+        )
+        eval_repo.consume_approval_and_grant_consent(
+            user_id=uid,
             campaign_id=campaign.id,
             action_type=ConsentActionType.CONTENT_REMOVAL,
-            footprint_ids=confirmed_ids,
-        ),
-    )
+            requested_footprint_ids=confirmed_ids,
+            approval_card_id=card_id,
+        )
     result = await runner.run(str(uid), str(campaign.id), "Benchmark execute and verify")
     tasks = eval_repo.list_agent_tasks(uid, campaign.id)
     reqs = eval_repo.list_deletion_requests(uid, campaign.id)
@@ -200,6 +214,19 @@ async def _run_parity_benchmark(
     }
 
 
+def render_comparison_table(report: dict[str, Any]) -> str:
+    """Refuse to render a framework comparison table from shared-pipeline adapter data."""
+    if (
+        report.get("sdk_independent_execution") is not True
+        or report.get("execution_architecture") != "independent_sdk_runs"
+    ):
+        raise ValueError(
+            "Refusing to render comparison table from shared_pipeline data; "
+            "independent SDK runs are required."
+        )
+    return "independent_sdk_runs"
+
+
 async def build_framework_comparison_report(
     *,
     repo: TerminatorRepository,
@@ -207,7 +234,7 @@ async def build_framework_comparison_report(
     user_id: UUID,
     campaign_id: UUID | None = None,
 ) -> dict[str, Any]:
-    """Return side-by-side Google ADK vs Azure AI Foundry execution comparison."""
+    """Return simulated single-pipeline telemetry with two provider adapter summaries."""
     adk_bench = await _run_parity_benchmark(
         framework=AgentFramework.GOOGLE_ADK, settings=settings
     )
@@ -224,6 +251,14 @@ async def build_framework_comparison_report(
     )
 
     return {
+        "simulated": True,
+        "execution_architecture": "shared_pipeline_with_provider_adapter",
+        "sdk_independent_execution": False,
+        "comparison_mode": "shared_pipeline_adapter_parity",
+        "comparison_note": (
+            "Simulated run over one shared SharedAgentToolSet pipeline with two advisory "
+            "provider adapters (not independent SDK runs)."
+        ),
         "active_framework": (
             campaign_execution["active_framework"]
             if campaign_execution
