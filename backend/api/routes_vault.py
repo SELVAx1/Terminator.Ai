@@ -34,7 +34,9 @@ from backend.security.auth import AuthenticatedUser, get_current_user
 from backend.security.encryption import TokenEncryptor
 from backend.security.vault import (
     SessionImportValidationError,
+    VaultConnectionState,
     get_export_instructions,
+    get_vault_connection_state,
     list_export_instructions,
 )
 from backend.services.audit_service import AuditService
@@ -53,8 +55,21 @@ router = APIRouter(prefix="/accounts/vault", tags=["credential_vault"])
 async def list_vault_accounts(
     user: AuthenticatedUser = Depends(get_current_user),
     repo: TerminatorRepository = Depends(get_repository),
+    encryptor: TokenEncryptor | None = Depends(get_token_encryptor),
 ):
-    return repo.list_vault_statuses(user.user_id)
+    rows = repo.list_vault_statuses(user.user_id)
+    out: list[VaultAccountStatusRead] = []
+    for row in rows:
+        state = get_vault_connection_state(
+            repo, user.user_id, row.platform_slug, encryptor=encryptor
+        )
+        error_code = (
+            "vault_corrupt_ciphertext"
+            if state == VaultConnectionState.CORRUPT_CIPHERTEXT
+            else None
+        )
+        out.append(row.model_copy(update={"connection_state": state.value, "error_code": error_code}))
+    return out
 
 
 @router.post(

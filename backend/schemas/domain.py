@@ -230,6 +230,8 @@ class VaultAccountStatusRead(BaseModel):
     session_expires_at: datetime | None = None
     expiry_source: str | None = None
     last_verified_at: datetime | None = None
+    connection_state: str | None = None
+    error_code: str | None = None
     created_at: datetime
 
 

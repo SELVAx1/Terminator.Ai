@@ -5,13 +5,14 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
 from backend.database.repositories import TerminatorRepository
 from backend.schemas.domain import PlatformSlug, SessionExportInstructionsRead
-from backend.security.encryption import TokenEncryptor
+from backend.security.encryption import TokenEncryptionError, TokenEncryptor
 
 
 class VaultNotFoundError(LookupError):
@@ -436,6 +437,66 @@ def encode_persistent_profile_state(
     return json.dumps(payload)
 
 
+class VaultConnectionState(StrEnum):
+    CONNECTED = "connected"
+    NOT_CONNECTED = "not_connected"
+    EXPIRED = "expired"
+    CORRUPT_CIPHERTEXT = "corrupt_ciphertext"
+
+
+def get_vault_connection_state(
+    repo: TerminatorRepository,
+    user_id: UUID,
+    platform: PlatformSlug,
+    *,
+    encryptor: TokenEncryptor | None = None,
+    now: datetime | None = None,
+) -> VaultConnectionState:
+    """Return authoritative vault connection state, distinguishing corrupt ciphertext from missing."""
+    vault_row = repo.get_vault_status(user_id, platform)
+    if vault_row is None or vault_row.status != "active":
+        return VaultConnectionState.NOT_CONNECTED
+
+    check_time = now or datetime.now(UTC)
+    exp = vault_row.session_expires_at
+    if exp is not None:
+        exp_utc = exp.replace(tzinfo=UTC) if exp.tzinfo is None else exp
+        if exp_utc <= check_time:
+            return VaultConnectionState.EXPIRED
+
+    ct = repo.get_session_ciphertext(user_id, platform)
+    if ct is None or not ct[1]:
+        return VaultConnectionState.NOT_CONNECTED
+
+    if encryptor is not None:
+        plaintext = ""
+        try:
+            plaintext = encryptor.decrypt(ct[1])
+            parsed = json.loads(plaintext)
+        except (TokenEncryptionError, ValueError, json.JSONDecodeError, TypeError):
+            return VaultConnectionState.CORRUPT_CIPHERTEXT
+        finally:
+            plaintext = ""
+            del plaintext
+
+        if not isinstance(parsed, dict):
+            return VaultConnectionState.CORRUPT_CIPHERTEXT
+        if parsed.get("mode") == "persistent_profile":
+            return (
+                VaultConnectionState.CONNECTED
+                if (parsed.get("profile_path") or vault_row.profile_path)
+                else VaultConnectionState.NOT_CONNECTED
+            )
+        cookies = parsed.get("cookies")
+        return (
+            VaultConnectionState.CONNECTED
+            if isinstance(cookies, list)
+            else VaultConnectionState.CORRUPT_CIPHERTEXT
+        )
+
+    return VaultConnectionState.CONNECTED
+
+
 def is_platform_connected(
     repo: TerminatorRepository,
     user_id: UUID,
@@ -444,45 +505,17 @@ def is_platform_connected(
     encryptor: TokenEncryptor | None = None,
     now: datetime | None = None,
 ) -> bool:
-    """Single source of truth for whether a platform has an active, unexpired credential_vault session.
-
-    Reads ONLY the credential_vault row (never browser_sessions) and accepts
-    mode='persistent_profile' identically to storageState/cookie sessions.
-    """
-    vault_row = repo.get_vault_status(user_id, platform)
-    if vault_row is None or vault_row.status != "active":
-        return False
-
-    check_time = now or datetime.now(UTC)
-    exp = vault_row.session_expires_at
-    if exp is not None:
-        exp_utc = exp.replace(tzinfo=UTC) if exp.tzinfo is None else exp
-        if exp_utc <= check_time:
-            return False
-
-    ct = repo.get_session_ciphertext(user_id, platform)
-    if ct is None or not ct[1]:
-        return bool(vault_row.profile_path)
-
-    if encryptor is not None:
-        plaintext = ""
-        try:
-            plaintext = encryptor.decrypt(ct[1])
-            parsed = json.loads(plaintext)
-        except (ValueError, json.JSONDecodeError, TypeError):
-            return False
-        finally:
-            plaintext = ""
-            del plaintext
-
-        if not isinstance(parsed, dict):
-            return False
-        if isinstance(parsed, dict) and parsed.get("mode") == "persistent_profile":
-            return bool(parsed.get("profile_path") or vault_row.profile_path)
-        cookies = parsed.get("cookies")
-        return isinstance(cookies, list)
-
-    return True
+    """Single source of truth for whether a platform has an active, decryptable credential_vault session."""
+    return (
+        get_vault_connection_state(
+            repo,
+            user_id,
+            platform,
+            encryptor=encryptor,
+            now=now,
+        )
+        == VaultConnectionState.CONNECTED
+    )
 
 
 @dataclass(frozen=True)
