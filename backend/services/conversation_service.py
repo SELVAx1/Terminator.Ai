@@ -5,7 +5,7 @@ import re
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from agents.shared.contracts.runner import AgentRunner
@@ -47,7 +47,7 @@ _SECRET_INPUT_RE = re.compile(
     r"(?i)(?:password|passwd|pwd|otp|totp|2fa\s*code)\s*[:=]"
 )
 _ACTION_VERB_RE = re.compile(
-    r"(?i)\b(?:scan|search|find|discover|lookup|delete|remove|erase|unlike|clear|wipe|clean|confirm|run|start)\b"
+    r"(?i)\b(?:scan|search|find|discover|lookup|check|delete|remove|erase|unlike|clear|wipe|confirm|start)\b"
 )
 _DOMAIN_TOPIC_RE = re.compile(
     r"(?i)\b(?:twitter|tweet|x\.com|instagram|insta|ig|facebook|fb|reddit|subreddit|"
@@ -109,6 +109,29 @@ def _is_small_talk(
     ):
         return True
     return not _ACTION_VERB_RE.search(stripped) and not _DOMAIN_TOPIC_RE.search(stripped)
+
+
+def classify_message_intent(
+    text: str,
+    *,
+    explicit_platforms: list[PlatformSlug],
+    handles: list[str],
+    urls: list[str],
+    emails: list[str],
+    is_sandbox_ack: bool = False,
+) -> Literal["small_talk", "domain_question", "action", "clarify"]:
+    """Classify user message intent before executing any connector or discovery work."""
+    if is_sandbox_ack:
+        return "action"
+    if _is_small_talk(text, handles=handles, urls=urls, emails=emails):
+        return "small_talk"
+    if _is_domain_question(text, handles=handles, urls=urls, emails=emails):
+        return "domain_question"
+    has_action = bool(_ACTION_VERB_RE.search(text))
+    has_target = bool(explicit_platforms or handles or urls or emails)
+    if has_action and has_target:
+        return "action"
+    return "clarify"
 
 
 def _is_domain_question(
@@ -367,6 +390,14 @@ class ConversationService:
                     "Ask any question about platform rules or privacy safety, or tell me an @username or URL to scan."
                 )
 
+        primary_plat = target_platforms[0] if target_platforms else PlatformSlug.TWITTER
+        plat_label = (
+            "Twitter (X)" if primary_plat == PlatformSlug.TWITTER else primary_plat.value.title()
+        )
+        offer_line = f"Want me to scan your {plat_label} account and prepare an approval card?"
+        if offer_line.lower() not in reply_text.lower() and "want me to" not in reply_text.lower():
+            reply_text = f"{reply_text.rstrip()} {offer_line}"
+
         return await self._emit(
             user_id=user_id,
             campaign_id=campaign_id,
@@ -376,7 +407,7 @@ class ConversationService:
                 "prompt": reply_text,
                 "expected_fields": ["platforms", "usernames", "profile_urls"],
                 "quick_replies": [
-                    "Scan my Twitter (X) handle @demo_user",
+                    f"Scan my {plat_label} posts",
                     "How does browser session import protect my privacy?",
                     "Scan Instagram and Reddit footprints",
                 ],
@@ -501,10 +532,16 @@ class ConversationService:
                 or campaign
             )
 
-        # 2. Platform / privacy Q&A (RAG policy path)
-        if not is_sandbox_ack and _is_domain_question(
-            text, handles=handles, urls=urls, emails=emails
-        ):
+        # 2. Platform / privacy Q&A (RAG policy path) and clarify fallback
+        intent = classify_message_intent(
+            text,
+            explicit_platforms=explicit_platforms,
+            handles=handles,
+            urls=urls,
+            emails=emails,
+            is_sandbox_ack=is_sandbox_ack,
+        )
+        if intent == "domain_question":
             reply = await self._answer_question(
                 user_id=user_id,
                 campaign_id=campaign_id,
@@ -513,6 +550,42 @@ class ConversationService:
                 is_simulation=campaign.is_simulation,
             )
             emitted.append(reply)
+            return emitted
+        if intent == "clarify":
+            has_action = bool(_ACTION_VERB_RE.search(text))
+            has_platform = bool(explicit_platforms)
+            if has_action and not has_platform:
+                prompt_text = (
+                    "Which platform would you like me to check — Twitter (X), Instagram, Facebook, "
+                    "or Reddit? Share the platform and an @username or URL when ready."
+                )
+            elif has_platform and not has_action:
+                pname = explicit_platforms[0].value.title()
+                prompt_text = (
+                    f"Got it — {pname}. Would you like me to scan your {pname} posts for removal, "
+                    f"or answer a question about {pname} deletion rules?"
+                )
+            else:
+                prompt_text = (
+                    "Tell me both the platform (Twitter/X, Instagram, Facebook, or Reddit) and what "
+                    "you'd like to do (e.g. 'scan my Instagram posts'), and I'll take it from there."
+                )
+            emitted.append(
+                await self._emit(
+                    user_id=user_id,
+                    campaign_id=campaign_id,
+                    role=MessageRole.AGENT,
+                    message_type=MessageType.AGENT_QUESTION,
+                    payload={
+                        "prompt": prompt_text,
+                        "expected_fields": ["platforms", "action"],
+                        "quick_replies": [
+                            "Scan my Instagram posts",
+                            "Scan my Twitter (X) handle @demo_user",
+                        ],
+                    },
+                )
+            )
             return emitted
 
         if handles or urls or emails:
