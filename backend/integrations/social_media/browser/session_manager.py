@@ -534,7 +534,6 @@ class SessionManager:
                 profile_dir_name=self.profile_dir_name(user_id, platform),
                 session_status="expired",
                 expires_at=datetime.now(UTC),
-                actions_executed_count=0,
                 detected_at=existing.detected_at if existing else None,
                 block_type=existing.block_type if existing else None,
                 cooldown_until=existing.cooldown_until if existing else None,
@@ -965,22 +964,24 @@ class SessionManager:
         return page
 
     def check_and_consume_action_budget(self, user_id: UUID, platform: PlatformSlug) -> None:
-        """Enforce cooldown guard, max 40 destructive actions per session, and daily cap."""
+        """Enforce cooldown guard and persistent per-account per-day destructive action cap."""
         self.assert_not_blocked(user_id, platform)
-        sess = self._repo.get_browser_session(user_id, platform)
-        current_count = sess.actions_executed_count if sess else 0
-        if current_count >= self._max_actions_per_session:
+        effective_cap = min(self._max_actions_per_session, self._daily_cap)
+        new_count = self._repo.increment_daily_action_count(user_id, platform, effective_cap)
+        if new_count < 0:
             raise SessionBudgetExceededError(
-                f"Session destructive action cap ({self._max_actions_per_session}) reached."
+                f"Daily destructive action cap ({effective_cap}) reached for {platform.value}."
             )
-        self._repo.increment_vault_daily_actions(user_id, platform, self._daily_cap)
+        sess = self._repo.get_browser_session(user_id, platform)
+        with contextlib.suppress(PermissionError):
+            self._repo.increment_vault_daily_actions(user_id, platform, self._daily_cap)
         self._repo.upsert_browser_session(
             user_id=user_id,
             platform_slug=platform,
             profile_dir_name=self.profile_dir_name(user_id, platform),
             session_status=sess.session_status if sess else "active",
             expires_at=sess.expires_at if sess else datetime.now(UTC) + self._session_ttl,
-            actions_executed_count=current_count + 1,
+            actions_executed_count=new_count,
             detected_at=sess.detected_at if sess else None,
             block_type=sess.block_type if sess else None,
             cooldown_until=sess.cooldown_until if sess else None,
@@ -1009,7 +1010,6 @@ class SessionManager:
             profile_dir_name=self.profile_dir_name(user_id, platform),
             session_status="expired",
             expires_at=check_time,
-            actions_executed_count=0,
             detected_at=existing.detected_at if existing else None,
             block_type=existing.block_type if existing else None,
             cooldown_until=existing.cooldown_until if existing else None,
@@ -1030,7 +1030,6 @@ class SessionManager:
             profile_dir_name=self.profile_dir_name(user_id, platform),
             session_status="destroyed",
             expires_at=datetime.now(UTC),
-            actions_executed_count=0,
         )
 
     def release_all_locks(self) -> None:

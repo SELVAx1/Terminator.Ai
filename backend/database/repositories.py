@@ -665,6 +665,23 @@ class TerminatorRepository(ABC):
     ) -> dict[str, Any] | None:
         raise NotImplementedError
 
+    # Item 13: Per-account per-day destructive action counters (survive session/vault resets)
+    @abstractmethod
+    def get_daily_action_count(
+        self, user_id: UUID, platform_slug: PlatformSlug, action_date: str | None = None
+    ) -> int:
+        raise NotImplementedError
+
+    @abstractmethod
+    def increment_daily_action_count(
+        self,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        daily_cap: int,
+        action_date: str | None = None,
+    ) -> int:
+        raise NotImplementedError
+
 
 class InMemoryRepository(TerminatorRepository):
     """In-memory repository for offline tests and local development."""
@@ -694,6 +711,7 @@ class InMemoryRepository(TerminatorRepository):
         self.flow_events: list[dict[str, Any]] = []
         self._next_flow_event_id = 1
         self.execution_jobs: dict[UUID, dict[str, Any]] = {}
+        self.daily_action_counters: dict[tuple[UUID, PlatformSlug, str], int] = {}
         self._runtime_lock = Lock()
 
     def list_platforms(self) -> list[SocialPlatformRead]:
@@ -1796,6 +1814,30 @@ class InMemoryRepository(TerminatorRepository):
             rec.update(updates)
             rec["updated_at"] = datetime.now(UTC).isoformat()
             return dict(rec)
+
+    def get_daily_action_count(
+        self, user_id: UUID, platform_slug: PlatformSlug, action_date: str | None = None
+    ) -> int:
+        day = action_date or datetime.now(UTC).date().isoformat()
+        with self._runtime_lock:
+            return self.daily_action_counters.get((user_id, platform_slug, day), 0)
+
+    def increment_daily_action_count(
+        self,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        daily_cap: int,
+        action_date: str | None = None,
+    ) -> int:
+        day = action_date or datetime.now(UTC).date().isoformat()
+        key = (user_id, platform_slug, day)
+        with self._runtime_lock:
+            current = self.daily_action_counters.get(key, 0)
+            if current >= daily_cap:
+                return -1
+            new_count = current + 1
+            self.daily_action_counters[key] = new_count
+            return new_count
 
 
 class SupabaseRepository(TerminatorRepository):
@@ -3085,3 +3127,39 @@ class SupabaseRepository(TerminatorRepository):
             .execute()
         )
         return dict(resp.data[0]) if resp.data else None
+
+    def get_daily_action_count(
+        self, user_id: UUID, platform_slug: PlatformSlug, action_date: str | None = None
+    ) -> int:
+        day = action_date or datetime.now(UTC).date().isoformat()
+        resp = (
+            self._client.table("daily_action_counters")
+            .select("action_count")
+            .eq("user_id", str(user_id))
+            .eq("platform_slug", platform_slug.value)
+            .eq("action_date", day)
+            .limit(1)
+            .execute()
+        )
+        if not resp.data:
+            return 0
+        return int(resp.data[0].get("action_count", 0))
+
+    def increment_daily_action_count(
+        self,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        daily_cap: int,
+        action_date: str | None = None,
+    ) -> int:
+        day = action_date or datetime.now(UTC).date().isoformat()
+        resp = self._client.rpc(
+            "increment_daily_action_counter",
+            {
+                "p_user_id": str(user_id),
+                "p_platform_slug": platform_slug.value,
+                "p_action_date": day,
+                "p_cap": daily_cap,
+            },
+        ).execute()
+        return int(resp.data) if resp.data is not None else -1
