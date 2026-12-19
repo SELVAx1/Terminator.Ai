@@ -361,6 +361,8 @@ class VerificationResultRead(BaseModel):
     evidence_storage_path: str | None = None
     notes: str = ""
     checked_at: datetime
+    last_verified_at: datetime | None = None
+    attempts: int = 1
     next_check_at: datetime | None = None
 
 

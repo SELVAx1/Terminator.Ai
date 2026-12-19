@@ -31,8 +31,13 @@ def build_campaign_report(
         for v in repo.list_verification_results(user_id, fp.id)
     ]
 
+    latest_by_footprint = {
+        v.footprint_id: v for v in sorted(verifications, key=lambda r: r.last_verified_at or r.checked_at)
+    }
     confirmed_removed = sum(
-        1 for v in verifications if v.outcome == VerificationOutcome.CONFIRMED_REMOVED
+        1
+        for v in latest_by_footprint.values()
+        if v.outcome == VerificationOutcome.CONFIRMED_REMOVED
     )
     failed_requests = [r for r in requests if r.status == LifecycleStatus.FAILED]
     failed_skipped = len(failed_requests)

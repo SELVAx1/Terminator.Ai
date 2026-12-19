@@ -1317,6 +1317,24 @@ class InMemoryRepository(TerminatorRepository):
         notes: str,
         next_check_at: datetime | None = None,
     ) -> VerificationResultRead:
+        now = datetime.now(UTC)
+        for idx, existing in enumerate(self.verification_results):
+            if existing.user_id == user_id and existing.footprint_id == footprint_id:
+                updated = existing.model_copy(
+                    update={
+                        "deletion_request_id": deletion_request_id,
+                        "outcome": outcome,
+                        "check_method": check_method,
+                        "http_status": http_status,
+                        "api_confirmed_absent": api_confirmed_absent,
+                        "notes": notes,
+                        "last_verified_at": now,
+                        "attempts": existing.attempts + 1,
+                        "next_check_at": next_check_at,
+                    }
+                )
+                self.verification_results[idx] = updated
+                return updated
         res = VerificationResultRead(
             id=uuid4(),
             user_id=user_id,
@@ -1327,7 +1345,9 @@ class InMemoryRepository(TerminatorRepository):
             http_status=http_status,
             api_confirmed_absent=api_confirmed_absent,
             notes=notes,
-            checked_at=datetime.now(UTC),
+            checked_at=now,
+            last_verified_at=now,
+            attempts=1,
             next_check_at=next_check_at,
         )
         self.verification_results.append(res)
@@ -2620,20 +2640,24 @@ class SupabaseRepository(TerminatorRepository):
         notes: str,
         next_check_at: datetime | None = None,
     ) -> VerificationResultRead:
-        resp = self._client.table("verification_results").insert(
+        resp = self._client.rpc(
+            "upsert_verification_result",
             {
-                "user_id": str(user_id),
-                "footprint_id": str(footprint_id),
-                "deletion_request_id": str(deletion_request_id) if deletion_request_id else None,
-                "outcome": outcome.value,
-                "check_method": check_method,
-                "http_status": http_status,
-                "api_confirmed_absent": api_confirmed_absent,
-                "notes": notes,
-                "next_check_at": next_check_at.isoformat() if next_check_at else None,
-            }
+                "p_user_id": str(user_id),
+                "p_footprint_id": str(footprint_id),
+                "p_deletion_request_id": (
+                    str(deletion_request_id) if deletion_request_id else None
+                ),
+                "p_outcome": outcome.value,
+                "p_check_method": check_method,
+                "p_http_status": http_status,
+                "p_api_confirmed_absent": api_confirmed_absent,
+                "p_notes": notes,
+                "p_next_check_at": next_check_at.isoformat() if next_check_at else None,
+            },
         ).execute()
-        return VerificationResultRead(**resp.data[0])
+        data = resp.data[0] if isinstance(resp.data, list) else resp.data
+        return VerificationResultRead(**data)
 
     def list_verification_results(
         self, user_id: UUID, footprint_id: UUID
