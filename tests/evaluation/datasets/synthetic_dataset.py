@@ -100,11 +100,14 @@ class EvaluationPlatformSimulator(SocialConnector):
         return [
             i.model_copy(
                 update={
-                    "metadata": {
-                        **i.metadata,
-                        "from_authenticated_feed": True,
-                        "authenticated_session_handle": "alex",
-                    }
+                    "metadata": (
+                        {
+                            **i.metadata,
+                            "authenticated_session_handle": "alex",
+                        }
+                        if self._scenario.is_connected
+                        else dict(i.metadata)
+                    )
                 }
             )
             for i in self._scenario.items
