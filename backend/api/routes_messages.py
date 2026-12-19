@@ -149,15 +149,19 @@ async def post_campaign_message(
 async def stream_campaign_events(
     campaign_id: UUID,
     request: Request,
-    access_token: str | None = Query(default=None),
     since_id: int = Query(default=0, ge=0),
     repo: TerminatorRepository = Depends(get_repository),
     bus: CampaignEventBus = Depends(get_event_bus),
     settings: Settings = Depends(get_settings),
 ):
-    """Server-Sent Events stream with subscribe-then-replay cursor deduplication."""
+    """Server-Sent Events stream with header-only JWT auth and subscribe-then-replay cursor deduplication."""
+    if request.query_params.get("access_token") is not None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Query-string access tokens are not accepted; use the Authorization header.",
+        )
     auth_header = request.headers.get("Authorization", "")
-    raw_jwt = auth_header[7:] if auth_header.lower().startswith("bearer ") else access_token
+    raw_jwt = auth_header[7:] if auth_header.lower().startswith("bearer ") else ""
     if not raw_jwt:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing token.")
 

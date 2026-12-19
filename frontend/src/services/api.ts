@@ -10,7 +10,6 @@ import {
   FrameworkComparisonReport,
   HealthResponse,
   IdentityProfile,
-  MessageType,
   PlatformSlug,
   SessionExportInstructions,
   SocialPlatform,
@@ -202,9 +201,9 @@ export const api = {
     onMessage: (msg: CampaignMessage) => void,
     onError?: () => void
   ): (() => void) => {
-    const url = `${API_BASE}/campaigns/${campaignId}/events?access_token=${encodeURIComponent(token)}`;
-    const es = new EventSource(url);
-    const eventTypes: MessageType[] = [
+    const controller = new AbortController();
+    const url = `${API_BASE}/campaigns/${campaignId}/events`;
+    const eventTypes = new Set<string>([
       "agent_question",
       "user_answer",
       "secure_entry_link",
@@ -213,22 +212,53 @@ export const api = {
       "approval_card",
       "progress_update",
       "result",
-    ];
-    for (const evt of eventTypes) {
-      es.addEventListener(evt, (event) => {
-        try {
-          const parsed = JSON.parse((event as MessageEvent).data) as CampaignMessage;
-          onMessage(parsed);
-        } catch {
-          // Ignore malformed SSE payload
+    ]);
+
+    void (async () => {
+      try {
+        const res = await fetch(url, {
+          headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          onError?.();
+          return;
         }
-      });
-    }
-    if (onError) {
-      es.onerror = () => onError();
-    }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let sepIdx: number;
+          while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+            const rawBlock = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            let eventName = "";
+            let dataText = "";
+            for (const line of rawBlock.split("\n")) {
+              if (line.startsWith("event:")) eventName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataText += line.slice(5).trim();
+            }
+            if (eventTypes.has(eventName) && dataText) {
+              try {
+                onMessage(JSON.parse(dataText) as CampaignMessage);
+              } catch {
+                // Ignore malformed SSE payload
+              }
+            }
+          }
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          onError?.();
+        }
+      }
+    })();
+
     return () => {
-      es.close();
+      controller.abort();
     };
   },
 
