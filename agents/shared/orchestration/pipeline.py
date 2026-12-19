@@ -172,6 +172,7 @@ class SharedAgentToolSet:
         executed: list[tuple[Any, PlatformSlug, UUID | None]] = []
         tool_calls: list[dict[str, Any]] = []
         abort_reason: str | None = None
+        touched_platforms: set[PlatformSlug] = set()
 
         for fp, slug in planned:
             if fp.removal_strategy not in (
@@ -194,6 +195,7 @@ class SharedAgentToolSet:
                 )
                 continue
 
+            touched_platforms.add(slug)
             try:
                 req = await self.gateway.execute_supported_content_removal(
                     user_id=user_id,
@@ -225,6 +227,10 @@ class SharedAgentToolSet:
                         "denied": str(exc),
                     }
                 )
+
+        if abort_reason is None and executed:
+            for slug in touched_platforms:
+                self.gateway.mark_clean_run_completed(user_id, slug)
 
         latency = max(1, int((time.perf_counter() - t0) * 1000))
         return executed, AgentStageResult(

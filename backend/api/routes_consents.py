@@ -347,13 +347,8 @@ async def approve_card_and_execute(
 
             if not aborted and not blocked_platforms and not campaign.is_simulation:
                 # Reset consecutive_blocks only after a completed post-cooldown run with zero blocks
-                sess_mgr = conv._gateway._connectors
                 for slug in touched_platforms:
-                    conn = sess_mgr.get(slug)
-                    if hasattr(conn, "_sessions"):
-                        existing_sess = repo.get_browser_session(user.user_id, slug)
-                        if existing_sess is not None and existing_sess.consecutive_blocks > 0:
-                            conn._sessions.mark_clean_run_completed(user.user_id, slug)
+                    gateway.mark_clean_run_completed(user.user_id, slug)
 
             if aborted and any(r.status == LifecycleStatus.SUBMITTED for r in executed_requests):
                 repo.update_campaign_status(

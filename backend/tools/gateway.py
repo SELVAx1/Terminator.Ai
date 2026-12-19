@@ -76,6 +76,13 @@ class ToolGateway:
         self._rag = rag_service or RAGPolicyService()
         self._sim_connectors: dict[tuple[UUID, PlatformSlug], SimulatedSocialConnector] = {}
 
+    def mark_clean_run_completed(self, user_id: UUID, platform_slug: PlatformSlug) -> None:
+        """Reset block ladder in browser_sessions after a clean post-cooldown run completes."""
+        conn = self._connectors.get(platform_slug)
+        sessions = getattr(conn, "_sessions", None)
+        if sessions is not None and hasattr(sessions, "record_clean_run_if_needed"):
+            sessions.record_clean_run_if_needed(user_id, platform_slug)
+
     def resolve_campaign_platform_mode(
         self,
         *,

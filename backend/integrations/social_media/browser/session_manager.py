@@ -857,6 +857,27 @@ class SessionManager:
             consecutive_blocks=0,
         )
 
+    def record_clean_run_if_needed(
+        self,
+        user_id: UUID,
+        platform: PlatformSlug,
+        *,
+        now: datetime | None = None,
+    ) -> BrowserSessionRead | None:
+        """Reset block ladder from browser_sessions (single source of truth) if post-cooldown run succeeded."""
+        check_time = now or datetime.now(UTC)
+        sess = self._repo.get_browser_session(user_id, platform)
+        if sess is None:
+            return None
+        if sess.consecutive_blocks <= 0 and sess.session_status != "blocked":
+            return sess
+        cooldown = sess.cooldown_until
+        if cooldown is not None:
+            cooldown_utc = cooldown.replace(tzinfo=UTC) if cooldown.tzinfo is None else cooldown
+            if cooldown_utc > check_time:
+                return sess
+        return self.mark_clean_run_completed(user_id, platform)
+
     def mark_needs_user(
         self,
         user_id: UUID,
