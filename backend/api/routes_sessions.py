@@ -113,24 +113,8 @@ async def resolve_session_challenge(
             return {"platform": platform.value, "outcome": LoginOutcome.BLOCKED_BY_PLATFORM.value}
         return {"platform": platform.value, "outcome": res.outcome.value, "reason": res.reason}
 
-    session_manager.mark_active(user.user_id, platform)
-    if campaign_id is not None and repo.get_campaign(user.user_id, campaign_id) is not None:
-        prog = repo.create_campaign_message(
-            user_id=user.user_id,
-            campaign_id=campaign_id,
-            role=MessageRole.SYSTEM,
-            message_type=MessageType.PROGRESS_UPDATE,
-            payload={
-                "stage": "challenge",
-                "status": "completed",
-                "platform": platform.value,
-                "message": f"{platform.value.title()} verification challenge completed in live session.",
-            },
-        )
-        await bus.publish(
-            user_id=user.user_id,
-            campaign_id=campaign_id,
-            event_type=MessageType.PROGRESS_UPDATE.value,
-            data=prog.model_dump(mode="json"),
-        )
-    return {"platform": platform.value, "outcome": LoginOutcome.LOGGED_IN.value}
+    return {
+        "platform": platform.value,
+        "outcome": LoginOutcome.UNVERIFIABLE.value,
+        "reason": "Only a live browser connector can verify an authenticated session.",
+    }

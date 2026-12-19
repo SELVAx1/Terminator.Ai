@@ -44,6 +44,7 @@ class LoginOutcome(StrEnum):
     NEEDS_USER = "NEEDS_USER"
     FAILED = "FAILED"
     BLOCKED_BY_PLATFORM = "BLOCKED_BY_PLATFORM"
+    UNVERIFIABLE = "UNVERIFIABLE"
 
 
 class LoginResult(BaseModel):
