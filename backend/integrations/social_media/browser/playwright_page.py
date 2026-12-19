@@ -15,6 +15,9 @@ from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 from backend.integrations.social_media.base import DiscoveredItem
+from backend.integrations.social_media.browser.session_manager import (
+    SessionReconnectRequiredError,
+)
 from backend.schemas.domain import ContentType
 from backend.security.sanitization import sanitize_challenge_url
 
@@ -119,6 +122,9 @@ class PlaywrightBrowserPage:
         self.last_reachability_status: int | None = None
         self.last_reachability_error: str | None = None
         self.last_reachability_elapsed_ms: int | None = None
+        self.last_empty_reason: str | None = None
+        self.last_empty_message: str | None = None
+        self.last_screens_read: int = 0
         self._loop_thread: _PlaywrightLoopThread | None = (
             _PlaywrightLoopThread() if playwright_starter is None else None
         )
@@ -568,12 +574,91 @@ class PlaywrightBrowserPage:
             )
         return results[:max_items]
 
+    async def _diagnose_empty_feed(self) -> tuple[str, str]:
+        """Distinguish page load failure, login/challenge wall, genuinely empty, vs selector mismatch."""
+        probe_script = """
+        () => ({
+            url: String(window.location.href || ''),
+            text: String((document.body && document.body.innerText) || '').slice(0, 2000),
+            has_password_input: Boolean(document.querySelector('input[type="password"]')),
+        })
+        """
+
+        async def _do() -> Any:
+            page = await self._ensure_page_inner()
+            return await page.evaluate(probe_script)
+
+        try:
+            snap = await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS as exc:
+            msg = f"Page failed to load while reading feed ({type(exc).__name__})."
+            logger.warning("empty_feed reason=page_load_failed detail=%s", msg)
+            return "page_load_failed", msg
+
+        if not isinstance(snap, dict):
+            msg = "Page did not return readable DOM state."
+            logger.warning("empty_feed reason=page_load_failed detail=%s", msg)
+            return "page_load_failed", msg
+
+        cur_url = str(snap.get("url") or self._url).lower()
+        body_text = str(snap.get("text") or "").strip()
+        body_lower = body_text.lower()
+        has_pw = bool(snap.get("has_password_input"))
+
+        wall_markers = (
+            "/accounts/login",
+            "/i/flow/login",
+            "/login",
+            "/challenge",
+            "/checkpoint",
+            "/two_factor",
+        )
+        if has_pw or any(m in cur_url for m in wall_markers):
+            msg = (
+                f"Login wall or challenge page encountered at "
+                f"{sanitize_challenge_url(cur_url)}; reconnect required."
+            )
+            logger.warning(
+                "empty_feed reason=challenge_or_login_wall url=%s",
+                sanitize_challenge_url(cur_url),
+            )
+            raise SessionReconnectRequiredError(msg)
+
+        empty_markers = (
+            "no posts yet",
+            "no tweets",
+            "hasn't posted",
+            "has not posted",
+            "0 posts",
+            "nothing here yet",
+            "no results",
+        )
+        if any(marker in body_lower for marker in empty_markers):
+            msg = "Profile loaded cleanly with no posts."
+            logger.info("empty_feed reason=genuinely_no_posts url=%s", sanitize_challenge_url(cur_url))
+            return "genuinely_no_posts", msg
+
+        if not body_text:
+            msg = "Page loaded with empty body content."
+            logger.warning("empty_feed reason=page_load_failed url=%s", sanitize_challenge_url(cur_url))
+            return "page_load_failed", msg
+
+        msg = "Found 0 items, selectors may need updating."
+        logger.warning(
+            "empty_feed reason=selector_mismatch message=%s url=%s",
+            msg,
+            sanitize_challenge_url(cur_url),
+        )
+        return "selector_mismatch", msg
+
     async def extract_profile_items(
         self,
         *,
         username: str | None = None,
         profile_url: str | None = None,
     ) -> list[DiscoveredItem]:
+        self.last_empty_reason = None
+        self.last_empty_message = None
         target_url = profile_url
         if not target_url and username:
             parsed = urlparse(self.url)
@@ -589,23 +674,23 @@ class PlaywrightBrowserPage:
         if target_url:
             try:
                 await self.goto(target_url)
-            except _BROWSER_SAFE_ERRORS:
+            except _BROWSER_SAFE_ERRORS as exc:
+                self.last_empty_reason = "page_load_failed"
+                self.last_empty_message = f"Page failed to load ({type(exc).__name__})."
+                logger.warning(
+                    "empty_feed reason=page_load_failed url=%s error=%s",
+                    sanitize_challenge_url(target_url),
+                    type(exc).__name__,
+                )
                 return []
 
         feed = await self.extract_feed_items(max_items=10)
         if feed:
             return feed
-        if target_url:
-            return [
-                DiscoveredItem(
-                    external_item_id=_derive_item_id(target_url),
-                    content_type=ContentType.PROFILE,
-                    source_url=target_url,
-                    text_content=f"Profile page for {username or _derive_handle(target_url) or target_url}",
-                    author_handle=(username.lstrip("@") if username else _derive_handle(target_url)),
-                    metadata={"extracted_via": "playwright"},
-                )
-            ]
+
+        reason, message = await self._diagnose_empty_feed()
+        self.last_empty_reason = reason
+        self.last_empty_message = message
         return []
 
     async def close(self) -> None:
