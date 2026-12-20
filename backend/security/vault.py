@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
@@ -441,7 +442,9 @@ class VaultConnectionState(StrEnum):
     CONNECTED = "connected"
     NOT_CONNECTED = "not_connected"
     EXPIRED = "expired"
+    PROFILE_MISSING = "profile_missing"
     CORRUPT_CIPHERTEXT = "corrupt_ciphertext"
+    ENCRYPTION_KEY_MISSING = "encryption_key_missing"
 
 
 def get_vault_connection_state(
@@ -468,33 +471,36 @@ def get_vault_connection_state(
     if ct is None or not ct[1]:
         return VaultConnectionState.NOT_CONNECTED
 
-    if encryptor is not None:
+    if encryptor is None:
+        return VaultConnectionState.ENCRYPTION_KEY_MISSING
+
+    plaintext = ""
+    try:
+        plaintext = encryptor.decrypt(ct[1])
+        parsed = json.loads(plaintext)
+    except (TokenEncryptionError, ValueError, json.JSONDecodeError, TypeError):
+        return VaultConnectionState.CORRUPT_CIPHERTEXT
+    finally:
         plaintext = ""
-        try:
-            plaintext = encryptor.decrypt(ct[1])
-            parsed = json.loads(plaintext)
-        except (TokenEncryptionError, ValueError, json.JSONDecodeError, TypeError):
-            return VaultConnectionState.CORRUPT_CIPHERTEXT
-        finally:
-            plaintext = ""
-            del plaintext
+        del plaintext
 
-        if not isinstance(parsed, dict):
-            return VaultConnectionState.CORRUPT_CIPHERTEXT
-        if parsed.get("mode") == "persistent_profile":
-            return (
-                VaultConnectionState.CONNECTED
-                if (parsed.get("profile_path") or vault_row.profile_path)
-                else VaultConnectionState.NOT_CONNECTED
-            )
-        cookies = parsed.get("cookies")
-        return (
-            VaultConnectionState.CONNECTED
-            if isinstance(cookies, list)
-            else VaultConnectionState.CORRUPT_CIPHERTEXT
-        )
-
-    return VaultConnectionState.CONNECTED
+    if not isinstance(parsed, dict):
+        return VaultConnectionState.CORRUPT_CIPHERTEXT
+    if parsed.get("mode") == "persistent_profile":
+        raw_path = str(parsed.get("profile_path") or vault_row.profile_path or "").strip()
+        if not raw_path:
+            return VaultConnectionState.NOT_CONNECTED
+        profile_path = Path(raw_path)
+        enc_archive = profile_path.with_name(f"{profile_path.name}.enc")
+        if profile_path.is_dir() or enc_archive.is_file():
+            return VaultConnectionState.CONNECTED
+        return VaultConnectionState.PROFILE_MISSING
+    cookies = parsed.get("cookies")
+    return (
+        VaultConnectionState.CONNECTED
+        if isinstance(cookies, list)
+        else VaultConnectionState.CORRUPT_CIPHERTEXT
+    )
 
 
 def is_platform_connected(

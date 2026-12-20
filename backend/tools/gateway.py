@@ -68,11 +68,13 @@ class ToolGateway:
         connectors: SocialConnectorRegistry,
         rate_limiter: PlatformRateLimiter | None = None,
         rag_service: RAGPolicyService | None = None,
+        encryptor: Any | None = None,
     ) -> None:
         self._repo = repo
         self._connectors = connectors
         self._rate_limiter = rate_limiter or PlatformRateLimiter()
         self._rag = rag_service or RAGPolicyService()
+        self._encryptor = encryptor
         self._sim_connectors: dict[tuple[UUID, PlatformSlug], SimulatedSocialConnector] = {}
 
     def mark_clean_run_completed(self, user_id: UUID, platform_slug: PlatformSlug) -> None:
@@ -92,7 +94,9 @@ class ToolGateway:
         """Call the single authoritative run-mode resolver for (user_id, campaign, platform)."""
         raw_conn = self._connectors.get(platform_slug)
         creds = getattr(raw_conn, "_creds", None)
-        encryptor = getattr(creds, "_encryptor", None) if creds is not None else None
+        encryptor = (
+            getattr(creds, "_encryptor", None) if creds is not None else None
+        ) or self._encryptor
         stats = campaign.summary_stats if isinstance(campaign.summary_stats, dict) else {}
         live_platforms = stats.get("live_platforms", [])
         return resolve_run_mode(
@@ -309,7 +313,9 @@ class ToolGateway:
 
         raw_connector = self._connectors.get(platform_slug)
         creds = getattr(raw_connector, "_creds", None)
-        encryptor = getattr(creds, "_encryptor", None) if creds is not None else None
+        encryptor = (
+            getattr(creds, "_encryptor", None) if creds is not None else None
+        ) or self._encryptor
         connected = is_platform_connected(
             self._repo,
             user_id,

@@ -115,7 +115,8 @@ async def run_single_scenario(
     user_id = uuid4()
     registry = SocialConnectorRegistry()
     registry.register(EvaluationPlatformSimulator(scenario))
-    gateway = ToolGateway(repo=repo, connectors=registry)
+    enc = TokenEncryptor(Fernet.generate_key().decode("utf-8"))
+    gateway = ToolGateway(repo=repo, connectors=registry, encryptor=enc)
 
     repo.create_identity_profile(
         user_id,
@@ -129,7 +130,6 @@ async def run_single_scenario(
     )
 
     if scenario.is_connected:
-        enc = TokenEncryptor(Fernet.generate_key().decode("utf-8"))
         repo.upsert_session_vault(
             user_id=user_id,
             platform_slug=scenario.platform,

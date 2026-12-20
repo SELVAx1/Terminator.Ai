@@ -69,11 +69,12 @@ async def list_vault_accounts(
         state = get_vault_connection_state(
             repo, user.user_id, row.platform_slug, encryptor=encryptor
         )
-        error_code = (
-            "vault_corrupt_ciphertext"
-            if state == VaultConnectionState.CORRUPT_CIPHERTEXT
-            else None
-        )
+        error_codes = {
+            VaultConnectionState.CORRUPT_CIPHERTEXT: "vault_corrupt_ciphertext",
+            VaultConnectionState.PROFILE_MISSING: "vault_profile_missing",
+            VaultConnectionState.ENCRYPTION_KEY_MISSING: "vault_encryption_key_missing",
+        }
+        error_code = error_codes.get(state)
         out.append(row.model_copy(update={"connection_state": state.value, "error_code": error_code}))
     return out
 
