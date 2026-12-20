@@ -151,13 +151,23 @@ export const VerificationResultCard: React.FC<VerificationResultCardProps> = ({
               isSimulated && rawNotes.toLowerCase().includes("dual-view check confirmed removal")
                 ? "Simulation sandbox dry-run: mock item marked absent in demo fixture."
                 : rawNotes;
+            const badgeClass =
+              displayOutcome === "CONFIRMED_REMOVED"
+                ? "text-emerald-300"
+                : displayOutcome === "SIMULATED_REMOVAL"
+                ? "text-indigo-300"
+                : displayOutcome === "UNVERIFIABLE" || displayOutcome === "INCONCLUSIVE"
+                ? "text-slate-300"
+                : displayOutcome === "VISIBILITY_CHANGED"
+                ? "text-amber-300"
+                : "text-rose-300";
             return (
               <div
                 key={String(v.id ?? index)}
                 className="flex items-center justify-between gap-2 text-slate-300"
               >
                 <span className="truncate">{displayNotes}</span>
-                <span className="shrink-0 font-mono text-[11px] text-emerald-300">
+                <span className={`shrink-0 font-mono text-[11px] ${badgeClass}`}>
                   {displayOutcome}
                 </span>
               </div>

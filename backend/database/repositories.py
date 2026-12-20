@@ -674,6 +674,12 @@ class TerminatorRepository(ABC):
     ) -> dict[str, Any] | None:
         raise NotImplementedError
 
+    @abstractmethod
+    def reconcile_orphaned_execution_jobs(
+        self, reason: str = "Server restarted before job completed."
+    ) -> int:
+        raise NotImplementedError
+
     # Item 13: Per-account per-day destructive action counters (survive session/vault resets)
     @abstractmethod
     def get_daily_action_count(
@@ -1846,8 +1852,9 @@ class InMemoryRepository(TerminatorRepository):
         return dict(rec)
 
     def get_execution_job(self, user_id: UUID, job_id: UUID) -> dict[str, Any] | None:
+        key = job_id if isinstance(job_id, UUID) else UUID(str(job_id))
         with self._runtime_lock:
-            rec = self.execution_jobs.get(job_id)
+            rec = self.execution_jobs.get(key)
             if rec is None or rec["user_id"] != str(user_id):
                 return None
             return dict(rec)
@@ -1855,13 +1862,28 @@ class InMemoryRepository(TerminatorRepository):
     def update_execution_job(
         self, user_id: UUID, job_id: UUID, updates: dict[str, Any]
     ) -> dict[str, Any] | None:
+        key = job_id if isinstance(job_id, UUID) else UUID(str(job_id))
         with self._runtime_lock:
-            rec = self.execution_jobs.get(job_id)
+            rec = self.execution_jobs.get(key)
             if rec is None or rec["user_id"] != str(user_id):
                 return None
             rec.update(updates)
             rec["updated_at"] = datetime.now(UTC).isoformat()
             return dict(rec)
+
+    def reconcile_orphaned_execution_jobs(
+        self, reason: str = "Server restarted before job completed."
+    ) -> int:
+        now_iso = datetime.now(UTC).isoformat()
+        count = 0
+        with self._runtime_lock:
+            for rec in self.execution_jobs.values():
+                if rec.get("status") in ("queued", "running"):
+                    rec["status"] = "failed"
+                    rec["last_error"] = reason
+                    rec["updated_at"] = now_iso
+                    count += 1
+        return count
 
     def get_daily_action_count(
         self, user_id: UUID, platform_slug: PlatformSlug, action_date: str | None = None
@@ -3203,6 +3225,23 @@ class SupabaseRepository(TerminatorRepository):
             .execute()
         )
         return dict(resp.data[0]) if resp.data else None
+
+    def reconcile_orphaned_execution_jobs(
+        self, reason: str = "Server restarted before job completed."
+    ) -> int:
+        resp = (
+            self._client.table("execution_jobs")
+            .update(
+                {
+                    "status": "failed",
+                    "last_error": reason,
+                    "updated_at": datetime.now(UTC).isoformat(),
+                }
+            )
+            .in_("status", ["queued", "running"])
+            .execute()
+        )
+        return len(resp.data or [])
 
     def get_daily_action_count(
         self, user_id: UUID, platform_slug: PlatformSlug, action_date: str | None = None

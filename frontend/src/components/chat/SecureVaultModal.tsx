@@ -289,6 +289,10 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
             const sess = sessionMap.get(p.slug);
             const selected = platform === p.slug;
             const sessBlocked = sess?.session_status === "blocked";
+            const isCorrupt =
+              active?.connection_state === "corrupt_ciphertext" ||
+              active?.error_code === "vault_corrupt_ciphertext";
+            const isExpired = active?.connection_state === "expired";
             return (
               <div
                 key={p.slug}
@@ -308,11 +312,19 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
                   <div className="font-semibold">{p.label}</div>
                   <div
                     className={`text-[11px] ${
-                      sessBlocked ? "text-amber-300" : "text-slate-400"
+                      isCorrupt
+                        ? "text-rose-300"
+                        : sessBlocked || isExpired
+                        ? "text-amber-300"
+                        : "text-slate-400"
                     }`}
                   >
-                    {sessBlocked
+                    {isCorrupt
+                      ? "Corrupt ciphertext · reconnect required"
+                      : sessBlocked
                       ? `Blocked cooldown (${sess?.block_type ?? "platform_block"})`
+                      : isExpired
+                      ? "Session expired · reconnect required"
                       : active
                       ? `Connected · ${active.status}`
                       : "Not connected"}
@@ -353,7 +365,26 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
           </div>
         )}
 
-        {selectedVault && !activeFlow && (
+        {selectedVault &&
+          !activeFlow &&
+          (selectedVault.connection_state === "corrupt_ciphertext" ||
+            selectedVault.error_code === "vault_corrupt_ciphertext") && (
+            <div className="mt-4 flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
+              <XCircle className="h-4 w-4 shrink-0 text-rose-400" />
+              <div>
+                <div className="font-semibold">{selectedLabel} session ciphertext is corrupt</div>
+                <div className="text-[11px] text-rose-200/85">
+                  Delete this vault entry and reconnect (the stored secret could not be decrypted
+                  with the current Fernet key).
+                </div>
+              </div>
+            </div>
+          )}
+
+        {selectedVault &&
+          !activeFlow &&
+          selectedVault.connection_state !== "corrupt_ciphertext" &&
+          selectedVault.error_code !== "vault_corrupt_ciphertext" && (
           <div className="mt-4 flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="h-4 w-4 text-emerald-400" />

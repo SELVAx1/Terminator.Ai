@@ -241,6 +241,26 @@ export const CampaignConversationPage: React.FC<CampaignConversationPageProps> =
     if (res.result_message) {
       mergeMessages([res.result_message]);
     }
+    if (res.job_id) {
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline) {
+        try {
+          const job = await api.getExecutionJob(token, res.job_id);
+          if (job.status === "completed" || job.status === "paused" || job.status === "failed") {
+            if (job.result_summary?.result_message) {
+              mergeMessages([job.result_summary.result_message]);
+            }
+            if (job.status === "failed" && job.last_error) {
+              setErrorBanner(`Execution job failed: ${job.last_error}`);
+            }
+            break;
+          }
+        } catch {
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+      }
+    }
     const latest = await api.listMessages(token, activeCampaignId);
     setMessages(latest);
     await refreshSidebar();
@@ -252,9 +272,14 @@ export const CampaignConversationPage: React.FC<CampaignConversationPageProps> =
     .find(
       (m) =>
         m.payload &&
-        (m.payload.execution_mode === "live" || m.payload.execution_mode === "simulated")
+        (m.payload.execution_mode === "live" ||
+          m.payload.execution_mode === "simulated" ||
+          m.payload.execution_mode === "needs_setup")
     );
-  const activeRunIsLive = latestRunModeMsg
+  const activeRunNeedsSetup = latestRunModeMsg?.payload.execution_mode === "needs_setup";
+  const activeRunIsLive = activeRunNeedsSetup
+    ? false
+    : latestRunModeMsg
     ? latestRunModeMsg.payload.execution_mode === "live"
     : !isSimulation && livePlatforms.length > 0;
   const secretWarning = SECRET_INPUT_RE.test(composerText);
@@ -390,12 +415,18 @@ export const CampaignConversationPage: React.FC<CampaignConversationPageProps> =
               {activeCampaign && (
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                    activeRunIsLive
+                    activeRunNeedsSetup
+                      ? "bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/40"
+                      : activeRunIsLive
                       ? "bg-amber-500/15 text-amber-300"
                       : "bg-indigo-500/15 text-indigo-300"
                   }`}
                 >
-                  {activeRunIsLive ? "Live Browser" : "Simulation Sandbox"}
+                  {activeRunNeedsSetup
+                    ? "Setup Required"
+                    : activeRunIsLive
+                    ? "Live Browser"
+                    : "Simulation Sandbox"}
                 </span>
               )}
             </div>

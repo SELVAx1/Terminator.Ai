@@ -176,3 +176,28 @@ def test_migration_0010_defines_execution_jobs_table():
     assert "attempt_count" in sql
     assert "last_error" in sql
     assert "pause_reason" in sql
+
+
+def test_reconcile_orphaned_execution_jobs_marks_stale_failed_and_preserves_terminal():
+    repo = InMemoryRepository()
+    user_id = uuid4()
+    campaign_id = uuid4()
+    consent_id = uuid4()
+    j_queued = repo.create_execution_job(
+        user_id=user_id, campaign_id=campaign_id, consent_id=consent_id, footprint_ids=[uuid4()]
+    )
+    j_running = repo.create_execution_job(
+        user_id=user_id, campaign_id=campaign_id, consent_id=consent_id, footprint_ids=[uuid4()]
+    )
+    j_done = repo.create_execution_job(
+        user_id=user_id, campaign_id=campaign_id, consent_id=consent_id, footprint_ids=[uuid4()]
+    )
+    repo.update_execution_job(user_id, j_running["id"], {"status": "running"})
+    repo.update_execution_job(user_id, j_done["id"], {"status": "completed"})
+
+    reclaimed = repo.reconcile_orphaned_execution_jobs()
+    assert reclaimed == 2
+    assert repo.get_execution_job(user_id, j_queued["id"])["status"] == "failed"
+    assert repo.get_execution_job(user_id, j_running["id"])["status"] == "failed"
+    assert "restarted" in (repo.get_execution_job(user_id, j_running["id"])["last_error"] or "").lower()
+    assert repo.get_execution_job(user_id, j_done["id"])["status"] == "completed"

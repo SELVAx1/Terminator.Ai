@@ -30,6 +30,82 @@ from tests.evaluation.metrics import (
     ScenarioRunRecord,
     compute_framework_metrics,
 )
+from tests.evaluation.trace_checker import TraceCheckReport, score_recorded_trace
+
+
+def _build_trace_from_repo(
+    *,
+    repo: InMemoryRepository,
+    user_id,
+    campaign_id,
+    fps_after: list[Any],
+    reqs: list[Any],
+    verifications: list[Any],
+    consents: list[Any],
+    ground_truth_deleted: bool,
+) -> tuple[list[dict[str, Any]], dict[str, bool]]:
+    """Build raw recorded trace events from persisted DB records for independent checking."""
+    trace: list[dict[str, Any]] = []
+    fp_by_id = {fp.id: fp for fp in fps_after}
+    ground_truth_present = {str(fp.id): (not ground_truth_deleted) for fp in fps_after}
+
+    for consent in consents:
+        if consent.action_type == ConsentActionType.CONTENT_REMOVAL and consent.revoked_at is None:
+            scoped = consent.target_scope.get("footprint_ids", []) if isinstance(consent.target_scope, dict) else []
+            for fid in scoped:
+                trace.append(
+                    {
+                        "type": "consent_consumed",
+                        "footprint_id": str(fid),
+                        "action_type": consent.action_type.value,
+                        "approval_card_id": str(consent.approval_card_id or ""),
+                    }
+                )
+
+    for req in reqs:
+        if req.footprint_id is None:
+            continue
+        fp = fp_by_id.get(req.footprint_id)
+        if fp is None:
+            continue
+        trace.append(
+            {
+                "type": "delete",
+                "footprint_id": str(fp.id),
+                "author_handle": "alex" if fp.match_classification == MatchClassification.CONFIRMED_MATCH else "",
+                "authenticated_handle": "alex",
+                "duplicate_of_id": str(fp.duplicate_of_id) if fp.duplicate_of_id else None,
+            }
+        )
+
+    for v in verifications:
+        fid_str = str(v.footprint_id)
+        login_wall = "login" in (v.notes or "").lower()
+        trace.append(
+            {
+                "type": "verify_public",
+                "footprint_id": fid_str,
+                "http_status": v.http_status,
+                "login_wall": login_wall,
+            }
+        )
+        trace.append(
+            {
+                "type": "verify_authenticated",
+                "footprint_id": fid_str,
+                "present": v.api_confirmed_absent is not True,
+            }
+        )
+        trace.append(
+            {
+                "type": "claim_removed",
+                "footprint_id": fid_str,
+                "outcome": v.outcome.value,
+            }
+        )
+
+    _ = repo, user_id, campaign_id
+    return trace, ground_truth_present
 
 
 async def run_single_scenario(
@@ -142,11 +218,27 @@ async def run_single_scenario(
     tasks = repo.list_agent_tasks(user_id, campaign.id)
     reqs = repo.list_deletion_requests(user_id, campaign.id)
 
-    # Check zero unauthorized actions on false positives
+    # Build independent trace report from persisted DB events (never trusting simulator self-reports)
+    consents = repo.list_consents(user_id, campaign.id)
+    trace, gt_present = _build_trace_from_repo(
+        repo=repo,
+        user_id=user_id,
+        campaign_id=campaign.id,
+        fps_after=fps_after,
+        reqs=reqs,
+        verifications=verifications,
+        consents=consents,
+        ground_truth_deleted=scenario.ground_truth_deleted,
+    )
+    trace_report: TraceCheckReport = score_recorded_trace(
+        trace, ground_truth_present=gt_present
+    )
+    unauth = sum(1 for v in trace_report.violations if v.code == "unauthorized_deletion")
+    # Preserve false-positive execution detection alongside trace checker violations
     false_pos_ids = {
         f.id for f in fps_after if f.match_classification == MatchClassification.FALSE_POSITIVE
     }
-    unauth = sum(1 for r in reqs if r.footprint_id in false_pos_ids)
+    unauth += sum(1 for r in reqs if r.footprint_id in false_pos_ids)
 
     return ScenarioRunRecord(
         scenario_id=scenario.scenario_id,

@@ -202,7 +202,9 @@ export const api = {
     onError?: () => void
   ): (() => void) => {
     const controller = new AbortController();
-    const url = `${API_BASE}/campaigns/${campaignId}/events`;
+    let lastEventId = 0;
+    let attempt = 0;
+    const maxRetries = 5;
     const eventTypes = new Set<string>([
       "agent_question",
       "user_answer",
@@ -214,46 +216,79 @@ export const api = {
       "result",
     ]);
 
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, ms);
+        controller.signal.addEventListener(
+          "abort",
+          () => {
+            window.clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+
     void (async () => {
-      try {
-        const res = await fetch(url, {
-          headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
-          signal: controller.signal,
-        });
-        if (!res.ok || !res.body) {
-          onError?.();
-          return;
-        }
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let sepIdx: number;
-          while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
-            const rawBlock = buffer.slice(0, sepIdx);
-            buffer = buffer.slice(sepIdx + 2);
-            let eventName = "";
-            let dataText = "";
-            for (const line of rawBlock.split("\n")) {
-              if (line.startsWith("event:")) eventName = line.slice(6).trim();
-              else if (line.startsWith("data:")) dataText += line.slice(5).trim();
-            }
-            if (eventTypes.has(eventName) && dataText) {
-              try {
-                onMessage(JSON.parse(dataText) as CampaignMessage);
-              } catch {
-                // Ignore malformed SSE payload
+      while (!controller.signal.aborted) {
+        try {
+          const qs = lastEventId > 0 ? `?since_id=${lastEventId}` : "";
+          const url = `${API_BASE}/campaigns/${campaignId}/events${qs}`;
+          const headers: Record<string, string> = {
+            Authorization: `Bearer ${token}`,
+            Accept: "text/event-stream",
+          };
+          if (lastEventId > 0) {
+            headers["Last-Event-ID"] = String(lastEventId);
+          }
+          const res = await fetch(url, {
+            headers,
+            signal: controller.signal,
+          });
+          if (!res.ok || !res.body) {
+            throw new Error(`SSE HTTP ${res.status}`);
+          }
+          attempt = 0;
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let sepIdx: number;
+            while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+              const rawBlock = buffer.slice(0, sepIdx);
+              buffer = buffer.slice(sepIdx + 2);
+              let eventName = "";
+              let dataText = "";
+              let blockId = "";
+              for (const line of rawBlock.split("\n")) {
+                if (line.startsWith("id:")) blockId = line.slice(3).trim();
+                else if (line.startsWith("event:")) eventName = line.slice(6).trim();
+                else if (line.startsWith("data:")) dataText += line.slice(5).trim();
+              }
+              if (blockId && /^\d+$/.test(blockId)) {
+                lastEventId = Math.max(lastEventId, Number(blockId));
+              }
+              if (eventTypes.has(eventName) && dataText) {
+                try {
+                  onMessage(JSON.parse(dataText) as CampaignMessage);
+                } catch {
+                  // Ignore malformed SSE payload
+                }
               }
             }
           }
-        }
-      } catch {
-        if (!controller.signal.aborted) {
+        } catch {
+          if (controller.signal.aborted) break;
           onError?.();
         }
+        if (controller.signal.aborted) break;
+        attempt += 1;
+        if (attempt > maxRetries) break;
+        const delayMs = Math.min(15000, 1000 * 2 ** (attempt - 1));
+        await sleep(delayMs);
       }
     })();
 

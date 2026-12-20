@@ -117,6 +117,8 @@ export interface VaultAccountStatus {
   daily_actions_count: number;
   session_expires_at?: string | null;
   last_verified_at?: string;
+  connection_state?: string | null;
+  error_code?: string | null;
   created_at: string;
 }
 
@@ -207,7 +209,7 @@ export interface ApprovalItem {
   platform: PlatformSlug;
   redacted_preview: string;
   strategy: string;
-  execution_mode?: "live" | "simulated";
+  execution_mode?: "live" | "simulated" | "needs_setup";
   confidence_score: number;
 }
 

@@ -1,6 +1,8 @@
 """Terminator FastAPI application entrypoint."""
 
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,7 +20,23 @@ from backend.api import (
     routes_sessions,
     routes_vault,
 )
+from backend.api.deps import get_repository
 from backend.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    try:
+        override = app.dependency_overrides.get(get_repository)
+        repo = override() if callable(override) else get_repository(get_settings())
+        reclaimed = repo.reconcile_orphaned_execution_jobs()
+        if reclaimed:
+            logger.info("Reconciled %d orphaned execution job(s) on startup.", reclaimed)
+    except Exception as exc:  # noqa: BLE001 - startup must not crash when DB is offline/unmigrated
+        logger.warning("Skipped orphaned execution job recovery on startup (%s).", type(exc).__name__)
+    yield
 
 
 def create_app() -> FastAPI:
@@ -28,6 +46,7 @@ def create_app() -> FastAPI:
         version="0.2.0",
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
+        lifespan=_lifespan,
     )
 
     app.add_middleware(
