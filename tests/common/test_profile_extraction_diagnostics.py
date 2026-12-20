@@ -39,15 +39,37 @@ class _FakeInnerDOMPage:
         self._diag = diag_payload
         self._rows = extracted_rows if extracted_rows is not None else []
         self.scroll_calls = 0
+        self.ready_polls = 0
+        self.ready_sequence: list[dict] | None = None
+        self.load_state_calls: list[str] = []
+        self.raise_networkidle: bool = False
 
     async def evaluate(self, script: str, *args):
         _ = args
         if "scrollTo" in script:
             self.scroll_calls += 1
             return self.scroll_calls
+        if "has_profile_root" in script and "p_all" not in script:
+            self.ready_polls += 1
+            if self.ready_sequence:
+                idx = min(self.ready_polls - 1, len(self.ready_sequence) - 1)
+                return dict(self.ready_sequence[idx])
+            return {
+                "ready_state": self._diag.get("ready_state", "complete"),
+                "has_header": self._diag.get("has_header", True),
+                "has_profile_root": self._diag.get("has_profile_root", True),
+                "login_wall_marker": self._diag.get("login_wall_marker", False),
+                "challenge_marker": self._diag.get("challenge_marker", False),
+            }
         if "ready_state" in script:
             return dict(self._diag)
         return list(self._rows)
+
+    async def wait_for_load_state(self, state: str, timeout: int = 5000) -> None:
+        _ = timeout
+        self.load_state_calls.append(state)
+        if state == "networkidle" and self.raise_networkidle:
+            raise TimeoutError("networkidle timed out")
 
     async def wait_for_timeout(self, ms: int) -> None:
         _ = ms
@@ -314,6 +336,11 @@ async def test_genuinely_empty_profile_returns_zero_with_explicit_reason(
             "reel_main": 0,
             "tv_main": 0,
             "article_count": 0,
+            "anchor_total": 12,
+            "body_text_length": 180,
+            "document_title": "handle_a (@handle_a) • Instagram photos and videos",
+            "has_header": True,
+            "has_profile_root": True,
             "login_wall_marker": False,
             "challenge_marker": False,
         },
@@ -329,5 +356,149 @@ async def test_genuinely_empty_profile_returns_zero_with_explicit_reason(
     assert pw.last_empty_reason == "genuinely_no_posts"
     assert "zero post links" in (pw.last_empty_message or "").lower()
     assert "profile_diagnostics" in caplog.text
+    assert "profile_diagnostics_empty_load" in caplog.text
+    assert "anchor_total=12" in caplog.text
+    assert "body_text_length=180" in caplog.text
+    assert "has_header=True" in caplog.text
     assert "discovery_empty" in caplog.text
     assert "genuinely_no_posts" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_interactive_then_complete_yields_items_on_second_check(tmp_path: Path):
+    inner = _FakeInnerDOMPage(
+        url="https://www.instagram.com/handle_a/",
+        diag_payload={
+            "final_url": "https://www.instagram.com/handle_a/",
+            "ready_state": "complete",
+            "p_all": 1,
+            "reel_all": 0,
+            "tv_all": 0,
+            "p_main": 1,
+            "reel_main": 0,
+            "tv_main": 0,
+            "article_count": 0,
+            "has_header": True,
+            "has_profile_root": True,
+            "login_wall_marker": False,
+            "challenge_marker": False,
+        },
+        extracted_rows=[
+            {
+                "source_url": "https://www.instagram.com/p/LATE1/",
+                "author_handle": "handle_a",
+                "text": "Loaded after interactive",
+            }
+        ],
+    )
+    inner.ready_sequence = [
+        {
+            "ready_state": "interactive",
+            "has_header": False,
+            "has_profile_root": False,
+            "login_wall_marker": False,
+            "challenge_marker": False,
+        },
+        {
+            "ready_state": "complete",
+            "has_header": True,
+            "has_profile_root": True,
+            "login_wall_marker": False,
+            "challenge_marker": False,
+        },
+    ]
+    inner.raise_networkidle = True
+    pw = _build_pw_wrapper(inner)
+    user_id, connector = _build_connector(tmp_path, pw)
+
+    items = await connector.discover_content(user_id=user_id, max_items=20)
+    assert [i.external_item_id for i in items] == ["LATE1"]
+    assert inner.ready_polls == 2
+    assert "networkidle" in inner.load_state_calls
+
+
+@pytest.mark.asyncio
+async def test_never_reaches_complete_produces_page_not_ready_not_genuinely_no_posts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    inner = _FakeInnerDOMPage(
+        url="https://www.instagram.com/handle_a/",
+        diag_payload={
+            "final_url": "https://www.instagram.com/handle_a/",
+            "ready_state": "interactive",
+            "p_all": 0,
+            "reel_all": 0,
+            "tv_all": 0,
+            "p_main": 0,
+            "reel_main": 0,
+            "tv_main": 0,
+            "article_count": 0,
+            "has_header": False,
+            "has_profile_root": False,
+            "login_wall_marker": False,
+            "challenge_marker": False,
+        },
+        extracted_rows=[],
+    )
+    pw = _build_pw_wrapper(inner)
+    pw_orig_wait = pw.wait_for_profile_ready
+
+    async def _fast_wait():
+        return await pw_orig_wait(timeout_ms=30, network_idle_timeout_ms=10, poll_interval_ms=10)
+
+    pw.wait_for_profile_ready = _fast_wait  # type: ignore[assignment]
+    user_id, connector = _build_connector(tmp_path, pw)
+
+    with caplog.at_level(logging.INFO), pytest.raises(BrowserChallengeError) as exc_info:
+        await connector.discover_content(user_id=user_id, max_items=20)
+
+    assert exc_info.value.outcome == LoginOutcome.FAILED
+    assert "page_not_ready" in str(exc_info.value).lower()
+    assert pw.last_empty_reason == "page_not_ready"
+    assert "genuinely_no_posts" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_discovery_exception_still_closes_page_and_releases_lock(tmp_path: Path):
+    inner = _FakeInnerDOMPage(
+        url="https://www.instagram.com/handle_a/",
+        diag_payload={
+            "final_url": "https://www.instagram.com/handle_a/",
+            "ready_state": "complete",
+            "p_all": 1,
+            "reel_all": 0,
+            "tv_all": 0,
+            "p_main": 1,
+            "reel_main": 0,
+            "tv_main": 0,
+            "article_count": 0,
+            "has_header": True,
+            "has_profile_root": True,
+            "login_wall_marker": False,
+            "challenge_marker": False,
+        },
+    )
+    pw = _build_pw_wrapper(inner)
+    closed = {"count": 0}
+
+    async def _track_close() -> None:
+        closed["count"] += 1
+
+    async def _boom(max_items: int = 50):
+        _ = max_items
+        raise RuntimeError("boom during extraction")
+
+    pw.close = _track_close  # type: ignore[assignment]
+    pw.extract_feed_items = _boom  # type: ignore[assignment]
+    user_id, connector = _build_connector(tmp_path, pw)
+
+    with pytest.raises(RuntimeError, match="boom during extraction"):
+        await connector.discover_content(user_id=user_id, max_items=20)
+
+    assert closed["count"] == 1
+    assert connector._sessions.get_active_page(user_id, PlatformSlug.INSTAGRAM) is None
+    # Profile lock must be released so a subsequent acquisition succeeds immediately.
+    pdir = connector._sessions.profile_path(user_id, PlatformSlug.INSTAGRAM)
+    lock = connector._sessions.acquire_profile_lock(pdir)
+    lock.release()
+

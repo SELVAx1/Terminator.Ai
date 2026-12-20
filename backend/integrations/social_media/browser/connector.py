@@ -1,6 +1,7 @@
 """Unified BrowserSessionConnector replacing OAuth connectors across all platforms."""
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import weakref
@@ -576,198 +577,267 @@ class BrowserSessionConnector(SocialConnector):
         max_items: int = 50,
     ) -> list[DiscoveredItem]:
         page, auth = await self.ensure_authenticated(user_id)
-        if auth.outcome == LoginOutcome.NEEDS_USER:
-            raise BrowserChallengeError(auth.outcome, auth.reason or "challenge", auth.url)
-        if auth.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
-            raise BrowserChallengeError(auth.outcome, auth.reason or "blocked", auth.url)
-        if auth.outcome != LoginOutcome.LOGGED_IN:
-            raise BrowserChallengeError(
-                LoginOutcome.FAILED,
-                auth.reason or "Authentication failed.",
-                auth.url,
-            )
-
-        logged_in_handle = await self._resolve_authenticated_handle(user_id, page)
-        if not logged_in_handle:
-            raise BrowserChallengeError(
-                LoginOutcome.FAILED,
-                (
-                    f"Could not resolve authenticated account handle for {self.selectors.display_name}. "
-                    "Discovery aborted to prevent enumerating another account's feed."
-                ),
-                auth.url,
-            )
-
-        own_profile_url = self._build_own_profile_url(logged_in_handle)
-        if _is_feed_or_explore_url(own_profile_url):
-            raise BrowserChallengeError(
-                LoginOutcome.FAILED,
-                (
-                    f"Discovery aborted: resolved target URL for {self.selectors.display_name} "
-                    "is a feed or explore page, not a user profile."
-                ),
-                auth.url,
-            )
-
-        await page.goto(own_profile_url)
-        if hasattr(page, "refresh_url"):
-            await page.refresh_url()
-        cur_url = str(getattr(page, "url", "") or "")
-
-        diag: dict[str, Any]
-        if hasattr(page, "collect_profile_diagnostics"):
-            diag = await page.collect_profile_diagnostics(
-                expected_profile_url=own_profile_url,
-                expected_handle=logged_in_handle,
-            )
-            cur_url = str(diag.get("final_url") or cur_url)
-        else:
-            url_contains_handle = bool(
-                logged_in_handle and logged_in_handle in cur_url.lower()
-            )
-            diag = {
-                "resolved_profile_url": own_profile_url,
-                "final_url": cur_url,
-                "url_contains_handle": url_contains_handle,
-                "ready_state": "unknown",
-                "p_all": 0,
-                "reel_all": 0,
-                "tv_all": 0,
-                "p_main": 0,
-                "reel_main": 0,
-                "tv_main": 0,
-                "article_count": 0,
-                "login_wall_marker": False,
-                "challenge_marker": False,
-            }
-            logger.info(
-                "profile_diagnostics resolved_profile_url=%s final_url=%s url_contains_handle=%s "
-                "ready_state=%s p_all=%d reel_all=%d tv_all=%d p_main=%d reel_main=%d tv_main=%d "
-                "article_count=%d login_wall=%s challenge=%s",
-                sanitize_challenge_url(own_profile_url),
-                sanitize_challenge_url(cur_url),
-                url_contains_handle,
-                "unknown",
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                False,
-                False,
-            )
-
-        # Outcome 1: final URL is not the authenticated profile -> fail closed.
-        if (
-            cur_url
-            and cur_url != "about:blank"
-            and (
-                _is_feed_or_explore_url(cur_url)
-                or not self._url_matches_profile(cur_url, logged_in_handle)
-            )
-        ):
-            raise BrowserChallengeError(
-                LoginOutcome.FAILED,
-                (
-                    f"Discovery aborted: browser landed on {sanitize_challenge_url(cur_url)} "
-                    f"instead of {self.selectors.display_name} profile @{logged_in_handle}."
-                ),
-                sanitize_challenge_url(cur_url),
-            )
-
-        # Outcome 2: on profile URL, but page shows a challenge or login wall -> fail with reason.
-        if diag.get("challenge_marker"):
-            raise BrowserChallengeError(
-                LoginOutcome.NEEDS_USER,
-                (
-                    f"Verification challenge detected on {self.selectors.display_name} profile "
-                    f"@{logged_in_handle}; complete verification and retry."
-                ),
-                sanitize_challenge_url(cur_url),
-            )
-        if diag.get("login_wall_marker"):
-            raise BrowserChallengeError(
-                LoginOutcome.FAILED,
-                (
-                    f"Login wall detected on {self.selectors.display_name} profile "
-                    f"@{logged_in_handle}; reconnect {self.selectors.display_name} in the Platform Session Vault."
-                ),
-                sanitize_challenge_url(cur_url),
-            )
-
-        if not hasattr(page, "extract_feed_items"):
-            return []
-
+        keep_open_for_challenge = False
         try:
-            items = await page.extract_feed_items(max_items=max_items)
-        except SessionReconnectRequiredError as exc:
-            raise BrowserChallengeError(
-                LoginOutcome.FAILED,
-                str(exc),
-                sanitize_challenge_url(cur_url),
-            ) from exc
+            if auth.outcome == LoginOutcome.NEEDS_USER:
+                keep_open_for_challenge = True
+                raise BrowserChallengeError(auth.outcome, auth.reason or "challenge", auth.url)
+            if auth.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
+                raise BrowserChallengeError(auth.outcome, auth.reason or "blocked", auth.url)
+            if auth.outcome != LoginOutcome.LOGGED_IN:
+                raise BrowserChallengeError(
+                    LoginOutcome.FAILED,
+                    auth.reason or "Authentication failed.",
+                    auth.url,
+                )
 
-        scoped: list[DiscoveredItem] = []
-        for item in items:
-            item_owner = canonicalize_handle(
-                item.author_handle, self.platform_slug
-            ) or canonicalize_handle(item.source_url, self.platform_slug)
-            if item_owner != logged_in_handle:
+            logged_in_handle = await self._resolve_authenticated_handle(user_id, page)
+            if not logged_in_handle:
+                raise BrowserChallengeError(
+                    LoginOutcome.FAILED,
+                    (
+                        f"Could not resolve authenticated account handle for {self.selectors.display_name}. "
+                        "Discovery aborted to prevent enumerating another account's feed."
+                    ),
+                    auth.url,
+                )
+
+            own_profile_url = self._build_own_profile_url(logged_in_handle)
+            if _is_feed_or_explore_url(own_profile_url):
+                raise BrowserChallengeError(
+                    LoginOutcome.FAILED,
+                    (
+                        f"Discovery aborted: resolved target URL for {self.selectors.display_name} "
+                        "is a feed or explore page, not a user profile."
+                    ),
+                    auth.url,
+                )
+
+            await page.goto(own_profile_url)
+            if hasattr(page, "wait_for_profile_ready"):
+                await page.wait_for_profile_ready()
+            if hasattr(page, "refresh_url"):
+                await page.refresh_url()
+            cur_url = str(getattr(page, "url", "") or "")
+
+            has_diagnostics = hasattr(page, "collect_profile_diagnostics")
+            diag: dict[str, Any]
+            if has_diagnostics:
+                diag = await page.collect_profile_diagnostics(
+                    expected_profile_url=own_profile_url,
+                    expected_handle=logged_in_handle,
+                )
+                cur_url = str(diag.get("final_url") or cur_url)
+            else:
+                url_contains_handle = bool(
+                    logged_in_handle and logged_in_handle in cur_url.lower()
+                )
+                diag = {
+                    "resolved_profile_url": own_profile_url,
+                    "final_url": cur_url,
+                    "url_contains_handle": url_contains_handle,
+                    "ready_state": "unknown",
+                    "has_profile_root": False,
+                    "p_all": 0,
+                    "reel_all": 0,
+                    "tv_all": 0,
+                    "p_main": 0,
+                    "reel_main": 0,
+                    "tv_main": 0,
+                    "article_count": 0,
+                    "login_wall_marker": False,
+                    "challenge_marker": False,
+                }
+                logger.info(
+                    "profile_diagnostics resolved_profile_url=%s final_url=%s url_contains_handle=%s "
+                    "ready_state=%s has_profile_root=%s p_all=%d reel_all=%d tv_all=%d "
+                    "p_main=%d reel_main=%d tv_main=%d article_count=%d login_wall=%s challenge=%s",
+                    sanitize_challenge_url(own_profile_url),
+                    sanitize_challenge_url(cur_url),
+                    url_contains_handle,
+                    "unknown",
+                    False,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    False,
+                    False,
+                )
+
+            # Outcome 1: final URL is not the authenticated profile -> fail closed.
+            if (
+                cur_url
+                and cur_url != "about:blank"
+                and (
+                    _is_feed_or_explore_url(cur_url)
+                    or not self._url_matches_profile(cur_url, logged_in_handle)
+                )
+            ):
+                raise BrowserChallengeError(
+                    LoginOutcome.FAILED,
+                    (
+                        f"Discovery aborted: browser landed on {sanitize_challenge_url(cur_url)} "
+                        f"instead of {self.selectors.display_name} profile @{logged_in_handle}."
+                    ),
+                    sanitize_challenge_url(cur_url),
+                )
+
+            # Outcome 2: on profile URL, but page shows a challenge or login wall -> fail with reason.
+            if diag.get("challenge_marker"):
+                keep_open_for_challenge = True
+                raise BrowserChallengeError(
+                    LoginOutcome.NEEDS_USER,
+                    (
+                        f"Verification challenge detected on {self.selectors.display_name} profile "
+                        f"@{logged_in_handle}; complete verification and retry."
+                    ),
+                    sanitize_challenge_url(cur_url),
+                )
+            if diag.get("login_wall_marker"):
+                raise BrowserChallengeError(
+                    LoginOutcome.FAILED,
+                    (
+                        f"Login wall detected on {self.selectors.display_name} profile "
+                        f"@{logged_in_handle}; reconnect {self.selectors.display_name} in the Platform Session Vault."
+                    ),
+                    sanitize_challenge_url(cur_url),
+                )
+
+            # Never treat an incomplete load as an empty profile.
+            ready_state = str(diag.get("ready_state") or "").lower()
+            if has_diagnostics and ready_state != "complete":
+                message = (
+                    f"page_not_ready: {self.selectors.display_name} profile @{logged_in_handle} "
+                    f"did not finish loading (ready_state={ready_state or 'unknown'})."
+                )
+                if hasattr(page, "last_empty_reason"):
+                    page.last_empty_reason = "page_not_ready"
+                if hasattr(page, "last_empty_message"):
+                    page.last_empty_message = message
                 logger.warning(
-                    "Discarding item outside authenticated account scope "
-                    "platform=%s user_id=%s expected_handle=%s item_owner=%s url=%s",
+                    "discovery_page_not_ready platform=%s user_id=%s handle=%s final_url=%s ready_state=%s",
                     self.slug,
                     user_id,
                     logged_in_handle,
-                    item_owner or "unknown",
-                    sanitize_challenge_url(item.source_url),
+                    sanitize_challenge_url(cur_url),
+                    ready_state or "unknown",
                 )
-                continue
-            scoped.append(
-                item.model_copy(
-                    update={
-                        "author_handle": item.author_handle or logged_in_handle,
-                        "metadata": {
-                            **item.metadata,
-                            "from_authenticated_feed": True,
-                            "authenticated_session_handle": logged_in_handle,
-                            "owner_handle": logged_in_handle,
-                        },
-                    }
+                raise BrowserChallengeError(
+                    LoginOutcome.FAILED,
+                    message,
+                    sanitize_challenge_url(cur_url),
                 )
-            )
 
-        # Outcome 3: on profile URL, fully loaded, no login/challenge wall, genuinely zero items.
-        if not scoped:
-            reason = "genuinely_no_posts"
-            if int(diag.get("p_all") or 0) + int(diag.get("reel_all") or 0) + int(diag.get("tv_all") or 0) == 0:
-                message = (
-                    f"{self.selectors.display_name} profile @{logged_in_handle} loaded cleanly "
-                    f"(ready_state={diag.get('ready_state', 'unknown')}) with zero post links."
-                )
-            else:
-                reason = "all_items_filtered_out_of_scope"
-                message = (
-                    f"{self.selectors.display_name} profile @{logged_in_handle} had candidate links "
-                    "but none matched the authenticated owner handle."
-                )
-            if hasattr(page, "last_empty_reason"):
-                page.last_empty_reason = reason
-            if hasattr(page, "last_empty_message"):
-                page.last_empty_message = message
-            logger.info(
-                "discovery_empty platform=%s user_id=%s handle=%s final_url=%s reason=%s detail=%s",
-                self.slug,
-                user_id,
-                logged_in_handle,
-                sanitize_challenge_url(cur_url),
-                reason,
-                message,
-            )
+            if not hasattr(page, "extract_feed_items"):
+                return []
 
-        return scoped
+            try:
+                items = await page.extract_feed_items(max_items=max_items)
+            except SessionReconnectRequiredError as exc:
+                raise BrowserChallengeError(
+                    LoginOutcome.FAILED,
+                    str(exc),
+                    sanitize_challenge_url(cur_url),
+                ) from exc
+
+            scoped: list[DiscoveredItem] = []
+            for item in items:
+                item_owner = canonicalize_handle(
+                    item.author_handle, self.platform_slug
+                ) or canonicalize_handle(item.source_url, self.platform_slug)
+                if item_owner != logged_in_handle:
+                    logger.warning(
+                        "Discarding item outside authenticated account scope "
+                        "platform=%s user_id=%s expected_handle=%s item_owner=%s url=%s",
+                        self.slug,
+                        user_id,
+                        logged_in_handle,
+                        item_owner or "unknown",
+                        sanitize_challenge_url(item.source_url),
+                    )
+                    continue
+                scoped.append(
+                    item.model_copy(
+                        update={
+                            "author_handle": item.author_handle or logged_in_handle,
+                            "metadata": {
+                                **item.metadata,
+                                "from_authenticated_feed": True,
+                                "authenticated_session_handle": logged_in_handle,
+                                "owner_handle": logged_in_handle,
+                            },
+                        }
+                    )
+                )
+
+            # Outcome 3: on profile URL, fully loaded, no login/challenge wall, genuinely zero items.
+            if not scoped:
+                has_links = (
+                    int(diag.get("p_all") or 0)
+                    + int(diag.get("reel_all") or 0)
+                    + int(diag.get("tv_all") or 0)
+                ) > 0
+                has_profile_root = bool(diag.get("has_profile_root", False))
+                if has_links:
+                    reason = "all_items_filtered_out_of_scope"
+                    message = (
+                        f"{self.selectors.display_name} profile @{logged_in_handle} had candidate links "
+                        "but none matched the authenticated owner handle."
+                    )
+                elif has_diagnostics and not has_profile_root:
+                    reason = "page_not_ready"
+                    message = (
+                        f"page_not_ready: {self.selectors.display_name} profile @{logged_in_handle} "
+                        "reached ready_state=complete without a profile root element."
+                    )
+                    if hasattr(page, "last_empty_reason"):
+                        page.last_empty_reason = reason
+                    if hasattr(page, "last_empty_message"):
+                        page.last_empty_message = message
+                    logger.warning(
+                        "discovery_page_not_ready platform=%s user_id=%s handle=%s final_url=%s reason=%s",
+                        self.slug,
+                        user_id,
+                        logged_in_handle,
+                        sanitize_challenge_url(cur_url),
+                        "missing_profile_root",
+                    )
+                    raise BrowserChallengeError(
+                        LoginOutcome.FAILED,
+                        message,
+                        sanitize_challenge_url(cur_url),
+                    )
+                else:
+                    reason = "genuinely_no_posts"
+                    message = (
+                        f"{self.selectors.display_name} profile @{logged_in_handle} loaded cleanly "
+                        f"(ready_state={diag.get('ready_state', 'unknown')}) with zero post links."
+                    )
+                if hasattr(page, "last_empty_reason"):
+                    page.last_empty_reason = reason
+                if hasattr(page, "last_empty_message"):
+                    page.last_empty_message = message
+                logger.info(
+                    "discovery_empty platform=%s user_id=%s handle=%s final_url=%s reason=%s detail=%s",
+                    self.slug,
+                    user_id,
+                    logged_in_handle,
+                    sanitize_challenge_url(cur_url),
+                    reason,
+                    message,
+                )
+
+            return scoped
+        finally:
+            if page is not None and not keep_open_for_challenge:
+                if hasattr(page, "close"):
+                    with contextlib.suppress(Exception):
+                        await page.close()
+                self._sessions.close_live_page(user_id, self.platform_slug)
 
     async def delete_content(
         self,

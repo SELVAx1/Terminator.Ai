@@ -23,6 +23,8 @@ from backend.security.sanitization import sanitize_challenge_url
 
 logger = logging.getLogger(__name__)
 REACHABILITY_PROBE_TIMEOUT_MS: int = 15_000
+PROFILE_LOAD_WAIT_TIMEOUT_MS: int = 20_000
+PROFILE_NETWORK_IDLE_TIMEOUT_MS: int = 5_000
 T = TypeVar("T")
 
 try:
@@ -543,6 +545,97 @@ class PlaywrightBrowserPage:
         except _BROWSER_SAFE_ERRORS:
             return None
 
+    async def wait_for_profile_ready(
+        self,
+        *,
+        timeout_ms: int = PROFILE_LOAD_WAIT_TIMEOUT_MS,
+        network_idle_timeout_ms: int = PROFILE_NETWORK_IDLE_TIMEOUT_MS,
+        poll_interval_ms: int = 250,
+    ) -> dict[str, Any]:
+        """Wait for ready_state=complete, a profile root element, and bounded network idle."""
+        ready_script = """
+        () => {
+            const bodyText = String((document.body && document.body.innerText) || '').slice(0, 2000);
+            const bodyLower = bodyText.toLowerCase();
+            const hasPw = Boolean(document.querySelector('input[type="password"]'));
+            const hasChallenge = Boolean(
+                document.querySelector(
+                    'iframe[title*="reCAPTCHA" i], iframe[src*="captcha" i], iframe[src*="arkose" i], '
+                    + 'input[name="verificationCode"], input[name="security_code"], '
+                    + '[data-testid="challenge_container"]'
+                )
+            ) || /confirm it'?s you|unusual login attempt|verify your identity|enter security code|confirm you'?re not a robot/.test(bodyLower);
+            const hasLogin = hasPw
+                || /log in to continue|please log in to continue|sign in to view|you must log in|log in to instagram/.test(bodyLower);
+            return {
+                ready_state: String(document.readyState || ''),
+                has_header: Boolean(document.querySelector('header')),
+                has_profile_root: Boolean(
+                    document.querySelector('header, main, [role="main"], article, a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]')
+                ),
+                login_wall_marker: hasLogin,
+                challenge_marker: hasChallenge,
+            };
+        }
+        """
+        deadline = time.monotonic() + (max(1, timeout_ms) / 1000.0)
+        sleep_s = max(0.01, poll_interval_ms / 1000.0)
+        last_snap: dict[str, Any] = {
+            "ready_state": "unknown",
+            "has_header": False,
+            "has_profile_root": False,
+            "login_wall_marker": False,
+            "challenge_marker": False,
+        }
+
+        async def _poll_once() -> dict[str, Any]:
+            page = await self._ensure_page_inner()
+            raw = await page.evaluate(ready_script)
+            return dict(raw) if isinstance(raw, dict) else {}
+
+        while True:
+            try:
+                snap = await self._on_pw_loop(_poll_once())
+                if snap:
+                    last_snap = {**last_snap, **snap}
+            except _BROWSER_SAFE_ERRORS as exc:
+                logger.debug("wait_for_profile_ready poll error: %s", type(exc).__name__)
+
+            state = str(last_snap.get("ready_state") or "").lower()
+            has_root = bool(last_snap.get("has_profile_root"))
+            is_wall = bool(last_snap.get("login_wall_marker") or last_snap.get("challenge_marker"))
+
+            if state == "complete" and (has_root or is_wall):
+                break
+            if is_wall and state in ("complete", "interactive"):
+                break
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(sleep_s)
+
+        async def _wait_idle() -> None:
+            page = await self._ensure_page_inner()
+            if hasattr(page, "wait_for_load_state"):
+                await page.wait_for_load_state("networkidle", timeout=network_idle_timeout_ms)
+
+        try:
+            await self._on_pw_loop(_wait_idle())
+        except _BROWSER_SAFE_ERRORS as exc:
+            # Tolerate networkidle timeouts on long-polling social sites.
+            logger.debug(
+                "wait_for_profile_ready networkidle tolerated (%s)",
+                type(exc).__name__,
+            )
+
+        logger.info(
+            "profile_ready_wait ready_state=%s has_profile_root=%s has_header=%s url=%s",
+            last_snap.get("ready_state"),
+            bool(last_snap.get("has_profile_root")),
+            bool(last_snap.get("has_header")),
+            sanitize_challenge_url(self._url),
+        )
+        return last_snap
+
     async def collect_profile_diagnostics(
         self,
         *,
@@ -555,9 +648,14 @@ class PlaywrightBrowserPage:
             const countAll = (sel) => document.querySelectorAll(sel).length;
             const main = document.querySelector('main');
             const countMain = (sel) => (main ? main.querySelectorAll(sel).length : 0);
-            const bodyText = String((document.body && document.body.innerText) || '').slice(0, 2000);
-            const bodyLower = bodyText.toLowerCase();
+            const bodyText = String((document.body && document.body.innerText) || '');
+            const bodySample = bodyText.slice(0, 2000);
+            const bodyLower = bodySample.toLowerCase();
             const hasPw = Boolean(document.querySelector('input[type="password"]'));
+            const hasHeader = Boolean(document.querySelector('header'));
+            const hasProfileRoot = Boolean(
+                document.querySelector('header, main, [role="main"], article, a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]')
+            );
             const hasChallengeMarker = Boolean(
                 document.querySelector(
                     'iframe[title*="reCAPTCHA" i], iframe[src*="captcha" i], iframe[src*="arkose" i], '
@@ -577,6 +675,11 @@ class PlaywrightBrowserPage:
                 reel_main: countMain('a[href*="/reel/"]'),
                 tv_main: countMain('a[href*="/tv/"]'),
                 article_count: countAll('article'),
+                anchor_total: countAll('a'),
+                body_text_length: bodyText.trim().length,
+                document_title: String(document.title || ''),
+                has_header: hasHeader,
+                has_profile_root: hasProfileRoot,
                 login_wall_marker: hasLoginMarker,
                 challenge_marker: hasChallengeMarker,
             };
@@ -610,6 +713,11 @@ class PlaywrightBrowserPage:
         reel_main = int(snap.get("reel_main") or 0)
         tv_main = int(snap.get("tv_main") or 0)
         article_count = int(snap.get("article_count") or 0)
+        anchor_total = int(snap.get("anchor_total") or 0)
+        body_text_length = int(snap.get("body_text_length") or 0)
+        document_title = str(snap.get("document_title") or "")
+        has_header = bool(snap.get("has_header", False))
+        has_profile_root = bool(snap.get("has_profile_root", has_header))
         final_url_lower = final_url.lower()
         url_login_wall = any(
             m in final_url_lower for m in ("/accounts/login", "/i/flow/login", "/login")
@@ -632,17 +740,23 @@ class PlaywrightBrowserPage:
             "reel_main": reel_main,
             "tv_main": tv_main,
             "article_count": article_count,
+            "anchor_total": anchor_total,
+            "body_text_length": body_text_length,
+            "document_title": document_title,
+            "has_header": has_header,
+            "has_profile_root": has_profile_root,
             "login_wall_marker": login_wall_marker,
             "challenge_marker": challenge_marker,
         }
         logger.info(
             "profile_diagnostics resolved_profile_url=%s final_url=%s url_contains_handle=%s "
-            "ready_state=%s p_all=%d reel_all=%d tv_all=%d p_main=%d reel_main=%d tv_main=%d "
-            "article_count=%d login_wall=%s challenge=%s",
+            "ready_state=%s has_profile_root=%s p_all=%d reel_all=%d tv_all=%d "
+            "p_main=%d reel_main=%d tv_main=%d article_count=%d login_wall=%s challenge=%s",
             sanitize_challenge_url(expected_profile_url),
             sanitize_challenge_url(final_url),
             url_contains_handle,
             ready_state,
+            has_profile_root,
             p_all,
             reel_all,
             tv_all,
@@ -653,6 +767,17 @@ class PlaywrightBrowserPage:
             login_wall_marker,
             challenge_marker,
         )
+        if ready_state.lower() == "complete" and p_all == 0:
+            logger.info(
+                "profile_diagnostics_empty_load final_url=%s anchor_total=%d "
+                "body_text_length=%d document_title=%r has_header=%s has_profile_root=%s",
+                sanitize_challenge_url(final_url),
+                anchor_total,
+                body_text_length,
+                document_title,
+                has_header,
+                has_profile_root,
+            )
         return diag
 
     async def extract_feed_items(

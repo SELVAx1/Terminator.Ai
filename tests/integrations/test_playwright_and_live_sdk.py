@@ -104,6 +104,25 @@ class _FakeRawPlaywrightPage:
     async def evaluate(self, script: str, _limit: int | None = None):
         if "scrollTo" in script:
             return 0
+        if "ready_state" in script:
+            return {
+                "final_url": self.url,
+                "ready_state": "complete",
+                "p_all": 0,
+                "reel_all": 0,
+                "tv_all": 0,
+                "p_main": 0,
+                "reel_main": 0,
+                "tv_main": 0,
+                "article_count": 1,
+                "anchor_total": 1,
+                "body_text_length": 40,
+                "document_title": "alex_pw (@alex_pw)",
+                "has_header": True,
+                "has_profile_root": True,
+                "login_wall_marker": False,
+                "challenge_marker": False,
+            }
         return [
             {
                 "source_url": "https://x.com/alex_pw/status/888001",
@@ -209,9 +228,12 @@ async def test_playwright_browser_page_full_connector_lifecycle():
         assert items[0].external_item_id == "888001"
         assert items[0].author_handle == "alex_pw"
         assert mgr._repo.get_browser_session(user_id, PlatformSlug.TWITTER).session_status == "active"
+        # Discovery closes the page and releases the session & lock on completion
+        assert mgr.get_active_page(user_id, PlatformSlug.TWITTER) is None
+        assert runtime.ctx.closed is True
 
         # Masked screenshot succeeds ONLY when mask selectors provided
-        pw_page = mgr.get_active_page(user_id, PlatformSlug.TWITTER)
+        pw_page = mgr.open_or_reuse_page(user_id, PlatformSlug.TWITTER)
         assert await pw_page.screenshot_masked([TWITTER_SELECTORS.password_input]) == b"masked-png"
 
         # 3-step UI deletion executes via Playwright locators
