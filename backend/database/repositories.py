@@ -1070,7 +1070,9 @@ class InMemoryRepository(TerminatorRepository):
             return None
         updates: dict[str, Any] = {"status": status, "updated_at": datetime.now(UTC)}
         if summary_stats is not None:
-            updates["summary_stats"] = summary_stats
+            merged = dict(campaign.summary_stats or {})
+            merged.update(summary_stats)
+            updates["summary_stats"] = merged
         if status == LifecycleStatus.VERIFIED:
             updates["completed_at"] = datetime.now(UTC)
         updated = campaign.model_copy(update=updates)
@@ -2428,7 +2430,10 @@ class SupabaseRepository(TerminatorRepository):
     ) -> CampaignRead | None:
         updates: dict[str, Any] = {"status": status.value}
         if summary_stats is not None:
-            updates["summary_stats"] = summary_stats
+            existing_campaign = self.get_campaign(user_id, campaign_id)
+            merged = dict((existing_campaign.summary_stats if existing_campaign else None) or {})
+            merged.update(summary_stats)
+            updates["summary_stats"] = merged
         if status == LifecycleStatus.VERIFIED:
             updates["completed_at"] = datetime.now(UTC).isoformat()
         resp = (

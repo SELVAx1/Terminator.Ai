@@ -33,7 +33,7 @@ from backend.services.audit_service import AuditService
 from backend.services.conversation_service import ConversationService
 from backend.services.event_bus import CampaignEventBus
 from backend.services.framework_comparison import record_framework_stage
-from backend.tools.gateway import ToolAuthorizationError, ToolGateway
+from backend.tools.gateway import RunModeMismatchError, ToolAuthorizationError, ToolGateway
 
 router = APIRouter(prefix="/consents", tags=["consents"])
 logger = logging.getLogger(__name__)
@@ -304,7 +304,7 @@ async def approve_card_and_execute(
                             platform_slug=slug,
                             deletion_request_id=req.id,
                         )
-                except (ConsentViolationError, ToolAuthorizationError) as exc:
+                except (ConsentViolationError, ToolAuthorizationError, RunModeMismatchError) as exc:
                     aborted = True
                     last_error = str(exc)
                     repo.update_execution_job(
@@ -339,7 +339,18 @@ async def approve_card_and_execute(
                     data=prog.model_dump(mode="json"),
                 )
 
-            if not aborted and not blocked_platforms and not campaign.is_simulation:
+            latest_campaign = repo.get_campaign(user.user_id, payload.campaign_id) or campaign
+            stored_run_mode = (
+                latest_campaign.summary_stats.get("run_mode")
+                if isinstance(latest_campaign.summary_stats, dict)
+                else None
+            )
+            is_live_campaign = (
+                stored_run_mode == "live"
+                if stored_run_mode in ("live", "simulated")
+                else (not latest_campaign.is_simulation)
+            )
+            if not aborted and not blocked_platforms and is_live_campaign:
                 # Reset consecutive_blocks only after a completed post-cooldown run with zero blocks
                 for slug in touched_platforms:
                     gateway.mark_clean_run_completed(user.user_id, slug)

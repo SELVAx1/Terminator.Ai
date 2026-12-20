@@ -289,6 +289,12 @@ export const CampaignConversationPage: React.FC<CampaignConversationPageProps> =
   };
 
   const activeCampaign = campaigns.find((c) => c.id === activeCampaignId);
+  const storedCampaignRunMode =
+    activeCampaign?.summary_stats &&
+    (activeCampaign.summary_stats.run_mode === "live" ||
+      activeCampaign.summary_stats.run_mode === "simulated")
+      ? (activeCampaign.summary_stats.run_mode as "live" | "simulated")
+      : null;
   const latestRunModeMsg = [...messages]
     .reverse()
     .find(
@@ -298,9 +304,12 @@ export const CampaignConversationPage: React.FC<CampaignConversationPageProps> =
           m.payload.execution_mode === "simulated" ||
           m.payload.execution_mode === "needs_setup")
     );
-  const activeRunNeedsSetup = latestRunModeMsg?.payload.execution_mode === "needs_setup";
+  const activeRunNeedsSetup =
+    storedCampaignRunMode === null && latestRunModeMsg?.payload.execution_mode === "needs_setup";
   const activeRunIsLive = activeRunNeedsSetup
     ? false
+    : storedCampaignRunMode !== null
+    ? storedCampaignRunMode === "live"
     : latestRunModeMsg
     ? latestRunModeMsg.payload.execution_mode === "live"
     : !isSimulation && livePlatforms.length > 0;

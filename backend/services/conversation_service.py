@@ -233,6 +233,11 @@ class ConversationService:
     def _resolve_mode(
         self, *, user_id: UUID, campaign: Any, platform: PlatformSlug, now: datetime
     ) -> RunModeDecision:
+        stored = self._gateway.get_stored_run_mode(
+            campaign=campaign, platform_slug=platform
+        )
+        if stored is not None:
+            return stored
         stats = (
             campaign.summary_stats
             if isinstance(getattr(campaign, "summary_stats", None), dict)

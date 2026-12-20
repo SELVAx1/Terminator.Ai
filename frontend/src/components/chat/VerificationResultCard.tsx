@@ -32,6 +32,7 @@ export const VerificationResultCard: React.FC<VerificationResultCardProps> = ({
   const hasSimulatedNotes = verifications.some((v) =>
     String(v.notes ?? "").toLowerCase().includes("simulation")
   );
+  const liveModeMismatch = explicitMode === "live" && hasSimulatedNotes;
   const isSimulated = explicitMode === "simulated" || (explicitMode !== "live" && hasSimulatedNotes);
 
   return (
@@ -81,6 +82,13 @@ export const VerificationResultCard: React.FC<VerificationResultCardProps> = ({
           <div className="text-[11px] text-slate-400">Blocked Platforms</div>
         </div>
       </div>
+
+      {liveModeMismatch && (
+        <div className="mt-3 rounded-lg border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-200">
+          Mode mismatch: this campaign was stored as live, but simulated verification notes were
+          received. Do not treat these items as removed.
+        </div>
+      )}
 
       {blockedAccounts.length > 0 && (
         <div className="mt-3 space-y-2">

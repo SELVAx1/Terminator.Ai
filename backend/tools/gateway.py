@@ -58,6 +58,10 @@ class ToolAuthorizationError(PermissionError):
     """Raised when ownership or deterministic permission checks fail."""
 
 
+class RunModeMismatchError(RuntimeError):
+    """Raised when a pipeline stage would deviate from the campaign's stored run mode."""
+
+
 class ToolGateway:
     """Single controlled gateway shared by both Google ADK and Azure AI Foundry agents."""
 
@@ -91,14 +95,80 @@ class ToolGateway:
         if sessions is not None and hasattr(sessions, "close_session"):
             sessions.close_session(user_id, platform_slug)
 
-    def resolve_campaign_platform_mode(
+    def get_stored_run_mode(
+        self,
+        *,
+        campaign: CampaignRead,
+        platform_slug: PlatformSlug,
+    ) -> RunModeDecision | None:
+        """Read the run mode locked onto the campaign record without re-calling resolve_run_mode."""
+        stats = campaign.summary_stats if isinstance(campaign.summary_stats, dict) else {}
+        stored_map = stats.get("resolved_run_modes")
+        if not isinstance(stored_map, dict):
+            return None
+        entry = stored_map.get(platform_slug.value)
+        if not isinstance(entry, dict) or entry.get("mode") not in ("live", "simulated"):
+            return None
+        return RunModeDecision(
+            mode=entry["mode"],
+            reason=str(entry.get("reason") or "stored_run_mode"),
+            global_simulation_off=bool(entry.get("global_simulation_off", entry["mode"] == "live")),
+            platform_opted_in=bool(entry.get("platform_opted_in", entry["mode"] == "live")),
+            vault_connected=bool(entry.get("vault_connected", entry["mode"] == "live")),
+            needs_setup=bool(entry.get("needs_setup", False)),
+        )
+
+    def store_run_mode(
+        self,
+        *,
+        user_id: UUID,
+        campaign_id: UUID,
+        platform_slug: PlatformSlug,
+        decision: RunModeDecision,
+    ) -> CampaignRead:
+        """Persist the resolved run mode onto the campaign record; forbid changing it mid-run."""
+        campaign = self._require_campaign(user_id, campaign_id)
+        existing = self.get_stored_run_mode(campaign=campaign, platform_slug=platform_slug)
+        if existing is not None and existing.mode != decision.mode:
+            raise RunModeMismatchError(
+                f"Run mode mismatch on campaign {campaign_id} platform={platform_slug.value}: "
+                f"stored mode is '{existing.mode}' and cannot change to '{decision.mode}' mid-run."
+            )
+        stats = dict(campaign.summary_stats or {})
+        stored_map = dict(stats.get("resolved_run_modes") or {})
+        stored_map[platform_slug.value] = {
+            "mode": decision.mode,
+            "reason": decision.reason,
+            "global_simulation_off": decision.global_simulation_off,
+            "platform_opted_in": decision.platform_opted_in,
+            "vault_connected": decision.vault_connected,
+            "needs_setup": decision.needs_setup,
+        }
+        any_live = any(
+            isinstance(v, dict) and v.get("mode") == "live" for v in stored_map.values()
+        )
+        updated = self._repo.update_campaign_summary_stats(
+            user_id,
+            campaign_id,
+            {
+                "resolved_run_modes": stored_map,
+                "run_mode": "live" if any_live else "simulated",
+            },
+        )
+        assert updated is not None
+        return updated
+
+    def resolve_and_store_run_mode(
         self,
         *,
         user_id: UUID,
         campaign: CampaignRead,
         platform_slug: PlatformSlug,
     ) -> RunModeDecision:
-        """Call the single authoritative run-mode resolver for (user_id, campaign, platform)."""
+        """Resolve run mode exactly once per (campaign, platform) and read the stored value thereafter."""
+        existing = self.get_stored_run_mode(campaign=campaign, platform_slug=platform_slug)
+        if existing is not None:
+            return existing
         raw_conn = self._connectors.get(platform_slug)
         creds = getattr(raw_conn, "_creds", None)
         encryptor = (
@@ -106,7 +176,7 @@ class ToolGateway:
         ) or self._encryptor
         stats = campaign.summary_stats if isinstance(campaign.summary_stats, dict) else {}
         live_platforms = stats.get("live_platforms", [])
-        return resolve_run_mode(
+        decision = resolve_run_mode(
             user_id,
             platform_slug,
             repo=self._repo,
@@ -114,6 +184,91 @@ class ToolGateway:
             live_platforms=live_platforms,
             encryptor=encryptor,
         )
+        logger.info(
+            "run_mode_resolved campaign_id=%s platform=%s mode=%s reason=%s",
+            campaign.id,
+            platform_slug.value,
+            decision.mode,
+            decision.reason,
+        )
+        self.store_run_mode(
+            user_id=user_id,
+            campaign_id=campaign.id,
+            platform_slug=platform_slug,
+            decision=decision,
+        )
+        return decision
+
+    def resolve_campaign_platform_mode(
+        self,
+        *,
+        user_id: UUID,
+        campaign: CampaignRead,
+        platform_slug: PlatformSlug,
+    ) -> RunModeDecision:
+        """Return stored run mode for (campaign, platform), resolving and storing once if absent."""
+        return self.resolve_and_store_run_mode(
+            user_id=user_id,
+            campaign=campaign,
+            platform_slug=platform_slug,
+        )
+
+    def _assert_stage_matches_run_mode(
+        self,
+        *,
+        campaign_id: UUID,
+        platform_slug: PlatformSlug,
+        stage: str,
+        stored: RunModeDecision,
+        connector: SocialConnector | None = None,
+        strategy: RemovalStrategy | None = None,
+        exec_mode: ExecutionMode | None = None,
+        check_real_connector: bool = True,
+    ) -> None:
+        logger.info(
+            "run_mode stage=%s campaign_id=%s platform=%s stored_mode=%s reason=%s",
+            stage,
+            campaign_id,
+            platform_slug.value,
+            stored.mode,
+            stored.reason,
+        )
+        if stored.is_live:
+            if connector is not None and isinstance(connector, SimulatedSocialConnector):
+                raise RunModeMismatchError(
+                    f"Run mode mismatch at stage={stage} campaign_id={campaign_id} "
+                    f"platform={platform_slug.value}: stored mode is 'live' but connector is SimulatedSocialConnector."
+                )
+            if strategy == RemovalStrategy.SIMULATED:
+                raise RunModeMismatchError(
+                    f"Run mode mismatch at stage={stage} campaign_id={campaign_id} "
+                    f"platform={platform_slug.value}: stored mode is 'live' but planned strategy is SIMULATED."
+                )
+            if exec_mode == ExecutionMode.SIMULATED:
+                raise RunModeMismatchError(
+                    f"Run mode mismatch at stage={stage} campaign_id={campaign_id} "
+                    f"platform={platform_slug.value}: stored mode is 'live' but execution_mode is SIMULATED."
+                )
+        else:
+            if (
+                check_real_connector
+                and connector is not None
+                and isinstance(connector, BrowserSessionConnector)
+            ):
+                raise RunModeMismatchError(
+                    f"Run mode mismatch at stage={stage} campaign_id={campaign_id} "
+                    f"platform={platform_slug.value}: stored mode is 'simulated' but connector is BrowserSessionConnector."
+                )
+            if strategy == RemovalStrategy.BROWSER_SESSION:
+                raise RunModeMismatchError(
+                    f"Run mode mismatch at stage={stage} campaign_id={campaign_id} "
+                    f"platform={platform_slug.value}: stored mode is 'simulated' but planned strategy is BROWSER_SESSION."
+                )
+            if exec_mode == ExecutionMode.BROWSER_SESSION:
+                raise RunModeMismatchError(
+                    f"Run mode mismatch at stage={stage} campaign_id={campaign_id} "
+                    f"platform={platform_slug.value}: stored mode is 'simulated' but execution_mode is BROWSER_SESSION."
+                )
 
     def _build_demo_simulator(
         self,
@@ -278,15 +433,8 @@ class ToolGateway:
         if platform is None:
             raise ValueError(f"Unknown platform {platform_slug.value}")
 
-        decision = self.resolve_campaign_platform_mode(
+        decision = self.resolve_and_store_run_mode(
             user_id=user_id, campaign=campaign, platform_slug=platform_slug
-        )
-        logger.info(
-            "run_mode stage=discovery campaign_id=%s platform=%s mode=%s reason=%s",
-            campaign_id,
-            platform_slug.value,
-            decision.mode,
-            decision.reason,
         )
         connector = self._resolve_connector(
             user_id=user_id,
@@ -296,10 +444,13 @@ class ToolGateway:
             usernames=usernames,
             profile_urls=profile_urls,
         )
-        if decision.is_live and isinstance(connector, SimulatedSocialConnector):
-            raise RuntimeError(
-                "Live discovery cannot use a simulated connector or demo fixtures."
-            )
+        self._assert_stage_matches_run_mode(
+            campaign_id=campaign_id,
+            platform_slug=platform_slug,
+            stage="discovery",
+            stored=decision,
+            connector=connector,
+        )
         if isinstance(connector, BrowserSessionConnector):
             try:
                 connector._sessions.assert_not_blocked(user_id, platform_slug)
@@ -445,13 +596,12 @@ class ToolGateway:
             if plat_slug is not None
             else None
         )
-        if decision is not None:
-            logger.info(
-                "run_mode stage=classification campaign_id=%s platform=%s mode=%s reason=%s",
-                campaign_id,
-                plat_slug.value,
-                decision.mode,
-                decision.reason,
+        if decision is not None and plat_slug is not None:
+            self._assert_stage_matches_run_mode(
+                campaign_id=campaign_id,
+                platform_slug=plat_slug,
+                stage="classification",
+                stored=decision,
             )
 
         profiles = self._repo.list_identity_profiles(user_id)
@@ -562,15 +712,8 @@ class ToolGateway:
             return updated
 
         caps = self._require_connector(platform_slug).get_capabilities()
-        decision = self.resolve_campaign_platform_mode(
+        decision = self.resolve_and_store_run_mode(
             user_id=user_id, campaign=campaign, platform_slug=platform_slug
-        )
-        logger.info(
-            "run_mode stage=planning campaign_id=%s platform=%s mode=%s reason=%s",
-            campaign_id,
-            platform_slug.value,
-            decision.mode,
-            decision.reason,
         )
         if not decision.is_live and not request_account_deletion:
             strategy = RemovalStrategy.SIMULATED
@@ -619,6 +762,14 @@ class ToolGateway:
                 }
             ]
             status = LifecycleStatus.NEEDS_USER_ACTION
+
+        self._assert_stage_matches_run_mode(
+            campaign_id=campaign_id,
+            platform_slug=platform_slug,
+            stage="planning",
+            stored=decision,
+            strategy=strategy,
+        )
 
         citations = [
             {
@@ -717,30 +868,37 @@ class ToolGateway:
             )
             raise
 
-        decision = self.resolve_campaign_platform_mode(
+        decision = self.resolve_and_store_run_mode(
             user_id=user_id, campaign=campaign, platform_slug=platform_slug
         )
-        logger.info(
-            "run_mode stage=execution campaign_id=%s platform=%s mode=%s reason=%s",
-            campaign_id,
-            platform_slug.value,
-            decision.mode,
-            decision.reason,
-        )
-
         if decision.global_simulation_off and decision.platform_opted_in and not decision.vault_connected:
             raise ToolAuthorizationError(
                 f"Cannot execute live browser-session deletion without an active vault login ({decision.reason})."
             )
+
+        exec_mode = (
+            ExecutionMode.BROWSER_SESSION if decision.is_live else ExecutionMode.SIMULATED
+        )
+        connector = self._resolve_connector(
+            user_id=user_id,
+            campaign=campaign,
+            platform_slug=platform_slug,
+            decision=decision,
+        )
+        self._assert_stage_matches_run_mode(
+            campaign_id=campaign_id,
+            platform_slug=platform_slug,
+            stage="execution",
+            stored=decision,
+            connector=connector,
+            exec_mode=exec_mode,
+        )
 
         idem_key = sha256_text(f"{campaign_id}:{footprint_id}:delete_post")
         existing = self._repo.get_deletion_request_by_idempotency(user_id, idem_key)
         if existing is not None:
             return existing
 
-        exec_mode = (
-            ExecutionMode.BROWSER_SESSION if decision.is_live else ExecutionMode.SIMULATED
-        )
         req = self._repo.create_deletion_request(
             user_id=user_id,
             campaign_id=campaign_id,
@@ -758,13 +916,6 @@ class ToolGateway:
             from_status=None,
             to_status=LifecycleStatus.AUTHORIZED.value,
             actor_type="backend_guard",
-        )
-
-        connector = self._resolve_connector(
-            user_id=user_id,
-            campaign=campaign,
-            platform_slug=platform_slug,
-            decision=decision,
         )
         if isinstance(connector, BrowserSessionConnector):
             try:
@@ -888,15 +1039,8 @@ class ToolGateway:
         if fp is None or fp.campaign_id != campaign_id:
             raise ToolAuthorizationError("Footprint not found.")
 
-        decision = self.resolve_campaign_platform_mode(
+        decision = self.resolve_and_store_run_mode(
             user_id=user_id, campaign=campaign, platform_slug=platform_slug
-        )
-        logger.info(
-            "run_mode stage=verification campaign_id=%s platform=%s mode=%s reason=%s",
-            campaign_id,
-            platform_slug.value,
-            decision.mode,
-            decision.reason,
         )
         connector = self._resolve_connector(
             user_id=user_id,
@@ -904,11 +1048,23 @@ class ToolGateway:
             platform_slug=platform_slug,
             decision=decision,
         )
+        self._assert_stage_matches_run_mode(
+            campaign_id=campaign_id,
+            platform_slug=platform_slug,
+            stage="verification",
+            stored=decision,
+            connector=connector,
+        )
         probe = await connector.verify_item_removal(
             external_item_id=fp.external_item_id,
             source_url=fp.source_url,
             user_id=user_id,
         )
+        if decision.is_live and "simulation sandbox dry-run" in (probe.notes or "").lower():
+            raise RunModeMismatchError(
+                f"Run mode mismatch at stage=verification campaign_id={campaign_id} "
+                f"platform={platform_slug.value}: stored mode is 'live' but verification returned a simulated dry-run result."
+            )
 
         check_method = "dual_view"
         result = self._repo.add_verification_result(
@@ -955,16 +1111,19 @@ class ToolGateway:
         campaign = self._require_campaign(user_id, campaign_id)
         assert_valid_transition(campaign.status, target_status)
         fps = self._repo.list_footprints(user_id, campaign_id=campaign_id)
-        stats = {
-            "total_footprints": len(fps),
-            "confirmed_matches": sum(
-                1 for f in fps if f.match_classification == MatchClassification.CONFIRMED_MATCH
-            ),
-            "verified_removals": sum(1 for f in fps if f.status == LifecycleStatus.VERIFIED),
-            "needs_user_action": sum(
-                1 for f in fps if f.status == LifecycleStatus.NEEDS_USER_ACTION
-            ),
-        }
+        stats = dict(campaign.summary_stats or {})
+        stats.update(
+            {
+                "total_footprints": len(fps),
+                "confirmed_matches": sum(
+                    1 for f in fps if f.match_classification == MatchClassification.CONFIRMED_MATCH
+                ),
+                "verified_removals": sum(1 for f in fps if f.status == LifecycleStatus.VERIFIED),
+                "needs_user_action": sum(
+                    1 for f in fps if f.status == LifecycleStatus.NEEDS_USER_ACTION
+                ),
+            }
+        )
         updated = self._repo.update_campaign_status(
             user_id, campaign_id, target_status, summary_stats=stats
         )

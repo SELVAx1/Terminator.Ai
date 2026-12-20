@@ -102,23 +102,44 @@ def build_campaign_report(
                     }
                 )
 
+    stats = campaign.summary_stats if isinstance(campaign.summary_stats, dict) else {}
+    stored_run_mode = stats.get("run_mode")
     has_live_request = any(r.execution_mode == ExecutionMode.BROWSER_SESSION for r in requests)
     has_live_footprint = any(f.removal_strategy == RemovalStrategy.BROWSER_SESSION for f in footprints)
-    execution_mode = (
-        "live"
-        if (has_live_request or has_live_footprint or not campaign.is_simulation)
-        else "simulated"
+    has_sim_request = any(r.execution_mode == ExecutionMode.SIMULATED for r in requests)
+    has_sim_verification = any(
+        "simulation sandbox dry-run" in (v.notes or "").lower() for v in verifications
     )
-    is_only_sim_requests = bool(requests) and all(
-        r.execution_mode == ExecutionMode.SIMULATED for r in requests
-    )
-    is_only_sim_footprints = bool(footprints) and all(
-        f.removal_strategy
-        in (RemovalStrategy.SIMULATED, RemovalStrategy.EXEMPTED, RemovalStrategy.UNSUPPORTED)
-        for f in footprints
-    ) and not has_live_request
-    if (not requests and not footprints and campaign.is_simulation) or is_only_sim_requests or is_only_sim_footprints:
+
+    if stored_run_mode == "live":
+        if has_sim_request or has_sim_verification:
+            raise RuntimeError(
+                f"Run mode mismatch on campaign {campaign.id}: stored run_mode is 'live' "
+                "but simulated execution or verification results were recorded."
+            )
+        execution_mode = "live"
+    elif stored_run_mode == "simulated":
         execution_mode = "simulated"
+    else:
+        execution_mode = (
+            "live"
+            if (has_live_request or has_live_footprint or not campaign.is_simulation)
+            else "simulated"
+        )
+        is_only_sim_requests = bool(requests) and all(
+            r.execution_mode == ExecutionMode.SIMULATED for r in requests
+        )
+        is_only_sim_footprints = bool(footprints) and all(
+            f.removal_strategy
+            in (RemovalStrategy.SIMULATED, RemovalStrategy.EXEMPTED, RemovalStrategy.UNSUPPORTED)
+            for f in footprints
+        ) and not has_live_request
+        if (
+            (not requests and not footprints and campaign.is_simulation)
+            or is_only_sim_requests
+            or is_only_sim_footprints
+        ):
+            execution_mode = "simulated"
 
     return {
         "campaign": campaign.model_dump(mode="json"),
