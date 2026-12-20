@@ -20,23 +20,6 @@ class AgentStageResult(BaseModel):
     error_message: str | None = None
 
 
-class AgentTaskRecord(BaseModel):
-    id: UUID
-    user_id: UUID
-    campaign_id: UUID
-    framework: AgentFramework
-    agent_name: str
-    model_name: str
-    status: str
-    input_tokens: int = 0
-    output_tokens: int = 0
-    latency_ms: int = 0
-    tool_calls_summary: list[dict[str, Any]] = Field(default_factory=list)
-    error_message: str | None = None
-    started_at: datetime
-    completed_at: datetime | None = None
-
-
 class CampaignConsolidatedReport(BaseModel):
     campaign_id: UUID
     framework: AgentFramework
