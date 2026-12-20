@@ -1,4 +1,7 @@
-"""Knowledge base markdown parser, chunker, deterministic embedder, and pgvector ingestion."""
+"""Knowledge base markdown parser, chunker, and deterministic lexical hash-vector embedder.
+
+Note: This module does NOT perform runtime pgvector ingestion or neural semantic embedding.
+"""
 
 import hashlib
 import math
@@ -22,7 +25,7 @@ class EmbeddingProvider(Protocol):
 
 
 class DeterministicHashEmbedder:
-    """Zero-network deterministic 1536-dim feature-hash embedder for local tests & offline RAG."""
+    """Zero-network deterministic 1536-dim feature-hash lexical embedder for local policy lookup."""
 
     def __init__(self, dim: int = EMBEDDING_DIM) -> None:
         self._dim = dim

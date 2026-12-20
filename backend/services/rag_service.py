@@ -1,4 +1,9 @@
-"""RAG retrieval service for official platform privacy policies and removal procedures."""
+"""Deterministic lexical policy retrieval service over local platform markdown files.
+
+Note: Uses `DeterministicHashEmbedder` (feature-hash lexical scoring) in memory over the
+local markdown files under `knowledge_base/`. It does NOT query `0003_pgvector_rag.sql`
+or produce neural/semantic embeddings at runtime.
+"""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,9 +23,11 @@ from knowledge_base.ingestion.verify_freshness import DEFAULT_MAX_AGE_DAYS, is_d
 
 @dataclass(frozen=True)
 class RetrievedPolicyEvidence:
-    """Structured RAG retrieval output with provenance and staleness flags.
+    """Structured local policy retrieval output with provenance and staleness flags.
 
-    Note: RAG evidence supports planning explanations ONLY and never grants authorization.
+    Note: `similarity_score` reflects deterministic hash-vector lexical overlap plus an
+    optional official-source boost, not neural semantic similarity. Policy evidence
+    supports planning explanations ONLY and never grants authorization.
     """
 
     platform: str
@@ -76,7 +83,7 @@ class RAGPolicyService:
             if doc.platform != platform.value:
                 continue
             sim = _cosine_similarity(q_vec, chunk.embedding)
-            # Slight official-source ranking boost while retaining semantic relevance
+            # Slight official-source ranking boost while retaining lexical hash-vector relevance
             rank_score = sim + (0.15 if (prefer_official and doc.is_official) else 0.0)
             scored.append((rank_score, doc, chunk))
 

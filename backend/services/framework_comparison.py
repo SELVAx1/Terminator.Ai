@@ -147,7 +147,7 @@ async def _run_parity_benchmark(
     runner = get_agent_runner(eval_cfg, repo=eval_repo, gateway=gateway)
 
     # Phase 1: Discovery -> Classification -> Planning
-    await runner.run(str(uid), str(campaign.id), "Benchmark discovery and plan")
+    await runner.run(str(uid), str(campaign.id), "Simulated adapter summary discovery and plan")
 
     # Phase 2: Bind consent to a server-issued approval card -> Execute -> Verify
     fps = eval_repo.list_footprints(uid, campaign_id=campaign.id)

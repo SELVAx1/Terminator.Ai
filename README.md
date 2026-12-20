@@ -21,12 +21,13 @@ It implements **one shared application** with **two swappable agent-framework ad
 
 ```text
 Terminator/
+├── extension/         # Chrome Manifest V3 extension (primary zero-CAPTCHA session connect path)
 ├── frontend/          # React + TypeScript + Vite + Tailwind conversational privacy UI
 ├── backend/           # FastAPI API, ToolGateway, Vault, SessionManager & Browser connectors
 ├── agents/            # Shared contracts/prompts + google_adk & azure_foundry adapters
-├── knowledge_base/    # Platform privacy/removal policy docs & ingestion helpers
+├── knowledge_base/    # Local markdown policy docs & deterministic lexical hash-vector parser
 ├── workers/           # Discovery, request monitor (zero mutation retries) & verification workers
-├── supabase/          # PostgreSQL migrations (0001–0013), RLS policies, pgvector & seed.sql
+├── supabase/          # PostgreSQL migrations (0001–0014), RLS policies & seed.sql
 ├── tests/             # Unit, integration, security, manual canary & trace-checked eval suites
 ├── .env.example       # Environment template
 ├── pyproject.toml     # Python dependencies and tooling configuration
@@ -111,6 +112,8 @@ Edit `.env` with your values:
 - **Required for session encryption & framework choice:**
   - `TOKEN_ENCRYPTION_KEY` — 32-byte URL-safe base64 Fernet key generated above.
   - `AGENT_FRAMEWORK` — `google_adk` or `azure_foundry`.
+  - `CORS_ORIGINS` — allowed SPA origins (default `http://localhost:5173`).
+  - `EXTENSION_CORS_ORIGINS` — comma-separated `chrome-extension://<id>` origins allowed on `/import-from-extension` (credentials off).
   - `MAX_IMPORTED_SESSION_DAYS` — upper cap in days for imported auth-cookie TTL (default `90`).
   - `PERSISTENT_SESSION_FALLBACK_DAYS` — fallback TTL in days (default `30`, never 24h) if a platform session cookie lacks an `expires` timestamp.
   - `BROWSER_HEADLESS` — set `true` on servers without a desktop display; interactive browser connect returns `501` and exposes `interactive_browser_available: false` so clients use `storageState` import instead.
@@ -136,7 +139,7 @@ Run the SQL migrations in your Supabase SQL Editor (or via Supabase CLI) in nume
 
 1. `supabase/migrations/0001_initial_schema.sql`
 2. `supabase/migrations/0002_rls_policies.sql`
-3. `supabase/migrations/0003_pgvector_rag.sql`
+3. `supabase/migrations/0003_pgvector_rag.sql` *(optional schema only — unused at runtime; see Known Limitations)*
 4. `supabase/migrations/0004_storage_buckets.sql`
 5. `supabase/migrations/0005_conversational_threads.sql`
 6. `supabase/migrations/0006_session_import_and_blocks.sql`
@@ -147,7 +150,8 @@ Run the SQL migrations in your Supabase SQL Editor (or via Supabase CLI) in nume
 11. `supabase/migrations/0011_daily_action_counters.sql`
 12. `supabase/migrations/0012_backfill_campaign_live_platforms.sql`
 13. `supabase/migrations/0013_verification_results_upsert.sql`
-14. `supabase/seed.sql`
+14. `supabase/migrations/0014_extension_connect_codes.sql`
+15. `supabase/seed.sql`
 
 > Never expose `SUPABASE_SERVICE_ROLE_KEY` or `TOKEN_ENCRYPTION_KEY` to `frontend/.env`.
 
@@ -239,4 +243,5 @@ The canary is skipped by default and refuses to run whenever `CI` is set.
 - **Durable Runtime & Header-Only SSE:** Live sessions use heartbeat-based stale reclaim (`90s`), rate limits use row-per-call counters with `GREATEST` cooldowns, destructive budgets persist per account per day in `daily_action_counters` across reconnect/expiry, verification results upsert one row per `footprint_id` (keeping `attempts`, `last_verified_at`, and `verification_history`), and SSE rejects `?access_token=` query-string JWTs.
 - **Honest Outcomes & Loud Errors:** Failed deletions are recorded once and skipped (`0` mutation retries). Platform blocks halt remaining actions under an escalating cooldown (`24h` → `72h` → `7d`) that resets only after a clean post-cooldown run. Non-browser connectors return `UNVERIFIABLE` (never `LOGGED_IN`). Configured live LLM SDK errors raise `LLMAdvisoryError` instead of silently falling back to empty text. Verification distinguishes `CONFIRMED_REMOVED`, `PUBLICLY_INACCESSIBLE`, `VISIBILITY_CHANGED`, `STILL_PUBLICLY_AVAILABLE`, and `INCONCLUSIVE` using structural `404`/`410` + login-wall detection and single-session batch profile diffs.
 - **Automated Access Limits:** Automated browser interaction may conflict with platform Terms of Service and trigger CAPTCHAs or checkpoints; live mode is off by default and intended only for testing on your own account. No CAPTCHA solving, stealth patches, randomized human-mimicry delays, or proxy rotation exist anywhere in this codebase.
-- **Pipeline, Evaluation & Adapter Architecture:** The product runs **one shared deterministic pipeline** (`SharedAgentToolSet`) with two advisory provider adapters (`google_adk` and `azure_foundry`). In-app adapter summaries are explicitly marked `simulated: true` and are not independent SDK benchmarks. Recorded evaluation traces are scored independently by `tests/evaluation/trace_checker.py` (ignoring simulator self-reports). Separate SDK-native benchmark results belong in the project report (e.g., the standalone Dec 13 triage benchmark on `gemini-3.1-flash-lite`, 30 tickets × 2 sequential repeats on a free tier: p95 6.5s vs 10.1s, wall 162s vs 197s, cold start 723ms vs 424ms, 89.7% pass both sides, 84 vs 50 LOC — noting the T20/T23 escalation/tool-scoring caveat, T29 as a genuine miss, and that 30 sequential cases cannot resolve a ~4% gap).
+- **Policy Retrieval (Lexical, Not Semantic/pgvector):** `RAGPolicyService` indexes the 4 local markdown files in memory using `DeterministicHashEmbedder` (a deterministic 1536-dim SHA-256 feature-hash vector providing **lexical token overlap**, not neural semantic similarity). Migration `0003_pgvector_rag.sql` is schema-only and is not queried at runtime.
+- **Pipeline, Evaluation & Adapter Architecture:** The product runs **one shared deterministic pipeline** (`SharedAgentToolSet`) with two advisory provider adapters (`google_adk` and `azure_foundry`). `framework_comparison.py` is hardcoded `simulated: true` — the in-app adapter summaries are **not** real SDK measurements or side-by-side benchmarks. Recorded evaluation traces are scored independently by `tests/evaluation/trace_checker.py` (ignoring simulator self-reports). Separate SDK-native benchmark results belong in the project report (e.g., the standalone Dec 13 triage benchmark on `gemini-3.1-flash-lite`, 30 tickets × 2 sequential repeats on a free tier: p95 6.5s vs 10.1s, wall 162s vs 197s, cold start 723ms vs 424ms, 89.7% pass both sides, 84 vs 50 LOC — noting the T20/T23 escalation/tool-scoring caveat, T29 as a genuine miss, and that 30 sequential cases cannot resolve a ~4% gap).
