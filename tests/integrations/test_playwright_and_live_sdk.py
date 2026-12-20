@@ -283,7 +283,8 @@ async def test_live_sdk_advisory_adapters_and_fallback():
     assert foundry_res.input_tokens == 95
     assert foundry_res.output_tokens == 38
 
-    from google.genai.errors import APIError
+    genai_errors = pytest.importorskip("google.genai.errors")
+    APIError = genai_errors.APIError
 
     class _FailingADKClient:
         async def generate(self, **_kwargs):

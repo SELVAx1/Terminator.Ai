@@ -192,6 +192,7 @@ def _setup_test_app(
     monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", fernet_key)
     monkeypatch.setenv("AGENT_FRAMEWORK", framework)
     monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("BROWSER_HEADLESS", "false")
 
     get_settings.cache_clear()
     _get_in_memory_repo.cache_clear()

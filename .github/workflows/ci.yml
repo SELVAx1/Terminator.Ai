@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "wip/*"]
+  pull_request:
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install with documented command
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,browser]"
+
+      - name: Lint
+        run: ruff check backend agents tests
+
+      - name: Run test suite (clean checkout, no .env)
+        run: pytest -q
