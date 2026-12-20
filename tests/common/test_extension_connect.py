@@ -271,3 +271,50 @@ def test_extension_manifest_and_migration_0014_hygiene():
     sql = Path("supabase/migrations/0014_extension_connect_codes.sql").read_text(encoding="utf-8")
     assert "CREATE TABLE IF NOT EXISTS public.extension_connect_codes" in sql
     assert "consume_extension_connect_code" in sql
+
+
+def test_storage_state_import_without_page_factory_refuses_to_store_unverified_session(
+    tmp_path: Path,
+):
+    secret = "test-jwt-secret-no-probe-32-bytes!"
+    fernet_key = Fernet.generate_key().decode("utf-8")
+    settings = Settings(
+        app_env="test",
+        supabase_url="",
+        supabase_service_role_key="",
+        supabase_jwt_secret=secret,
+        token_encryption_key=fernet_key,
+    )
+    repo = InMemoryRepository()
+    enc = TokenEncryptor(fernet_key)
+    # No page_factory -> health probe cannot run!
+    mgr = SessionManager(repo=repo, profile_root=tmp_path, page_factory=None)
+    registry = SocialConnectorRegistry()
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_repository] = lambda: repo
+    app.dependency_overrides[get_token_encryptor] = lambda: enc
+    app.dependency_overrides[get_session_manager] = lambda: mgr
+    app.dependency_overrides[get_connector_registry] = lambda: registry
+    client = TestClient(app)
+
+    user_id = uuid4()
+    token = jwt.encode(
+        {
+            "sub": str(user_id),
+            "email": "noprobe@example.com",
+            "aud": "authenticated",
+            "exp": int(time.time()) + 3600,
+        },
+        secret,
+        algorithm="HS256",
+    )
+    resp = client.post(
+        "/api/v1/accounts/vault/instagram/import-session",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"storage_state": _valid_ig_state(), "vault_consent_accepted": True},
+    )
+    assert resp.status_code == 422
+    assert "probe" in resp.json()["detail"].lower()
+    assert repo.get_vault_status(user_id, PlatformSlug.INSTAGRAM) is None

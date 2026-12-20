@@ -150,35 +150,40 @@ async def validate_probe_and_store_session(
         max_cookie_ttl_days=settings.max_imported_session_days,
     )
 
-    if session_manager._page_factory is not None:
-        selectors = PLATFORM_SELECTORS[platform]
-        connector = registry.get(platform)
-        with session_manager.ephemeral_profile(user_id, platform) as probe_dir:
-            page = session_manager._page_factory(probe_dir)
-            try:
-                if hasattr(page, "hydrate_session"):
-                    await page.hydrate_session(validated.cookies, validated.origins)
-                await page.goto(selectors.home_url)
-                if isinstance(connector, BrowserSessionConnector):
-                    probe_res = await connector.classify_page_state(page)
-                else:
-                    logged_in = await page.has_selector(selectors.authenticated_indicator)
-                    probe_res = type(
-                        "_Probe",
-                        (),
-                        {
-                            "outcome": LoginOutcome.LOGGED_IN if logged_in else LoginOutcome.FAILED,
-                            "reason": "Session probe failed." if not logged_in else None,
-                        },
-                    )()
-            finally:
-                await _close_page(page)
+    if session_manager._page_factory is None:
+        raise SessionHealthProbeError(
+            "Session health probe cannot run because no browser page factory is configured. "
+            "Refusing to store an unverified session; nothing stored."
+        )
 
-        if probe_res.outcome != LoginOutcome.LOGGED_IN:
-            raise SessionHealthProbeError(
-                f"Session health probe failed ({probe_res.outcome.value}): "
-                f"{probe_res.reason or 'Session is logged out or challenged.'} Nothing stored."
-            )
+    selectors = PLATFORM_SELECTORS[platform]
+    connector = registry.get(platform)
+    with session_manager.ephemeral_profile(user_id, platform) as probe_dir:
+        page = session_manager._page_factory(probe_dir)
+        try:
+            if hasattr(page, "hydrate_session"):
+                await page.hydrate_session(validated.cookies, validated.origins)
+            await page.goto(selectors.home_url)
+            if isinstance(connector, BrowserSessionConnector):
+                probe_res = await connector.classify_page_state(page)
+            else:
+                logged_in = await page.has_selector(selectors.authenticated_indicator)
+                probe_res = type(
+                    "_Probe",
+                    (),
+                    {
+                        "outcome": LoginOutcome.LOGGED_IN if logged_in else LoginOutcome.FAILED,
+                        "reason": "Session probe failed." if not logged_in else None,
+                    },
+                )()
+        finally:
+            await _close_page(page)
+
+    if probe_res.outcome != LoginOutcome.LOGGED_IN:
+        raise SessionHealthProbeError(
+            f"Session health probe failed ({probe_res.outcome.value}): "
+            f"{probe_res.reason or 'Session is logged out or challenged.'} Nothing stored."
+        )
 
     encrypted_state = encryptor.encrypt(validated.to_storage_state_json())
     verified_at = datetime.now(UTC)
