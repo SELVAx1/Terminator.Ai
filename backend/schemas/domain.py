@@ -165,6 +165,25 @@ class SessionImportRequest(BaseModel):
     consent_text_version: str = "2026-12-session-v1"
 
 
+class ExtensionConnectCodeRequest(BaseModel):
+    vault_consent_accepted: bool = Field(
+        default=True,
+        description="Explicit user consent for storing encrypted session cookies imported from the extension.",
+    )
+    consent_text_version: str = "2026-12-session-v1"
+
+
+class ExtensionConnectCodeResponse(BaseModel):
+    code: str
+    platform: PlatformSlug
+    expires_at: datetime
+
+
+class ExtensionSessionImportRequest(BaseModel):
+    code: str = Field(..., min_length=4, max_length=64)
+    storage_state: dict[str, Any] | str
+
+
 class SessionExportInstructionsRead(BaseModel):
     platform: PlatformSlug
     display_name: str

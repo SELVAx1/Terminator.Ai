@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Terminator Session Connector",
+  "version": "1.0.0",
+  "description": "Connects your own social platform session cookies directly to your configured Terminator API using a single-use connect code.",
+  "permissions": [
+    "cookies",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://instagram.com/*",
+    "https://*.instagram.com/*",
+    "https://facebook.com/*",
+    "https://*.facebook.com/*",
+    "https://x.com/*",
+    "https://*.x.com/*",
+    "https://twitter.com/*",
+    "https://*.twitter.com/*",
+    "https://reddit.com/*",
+    "https://*.reddit.com/*",
+    "http://localhost:8000/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Terminator Session Connector"
+  },
+  "options_page": "options.html",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self';"
+  }
+}

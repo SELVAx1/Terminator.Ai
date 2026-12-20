@@ -697,6 +697,30 @@ class TerminatorRepository(ABC):
     ) -> int:
         raise NotImplementedError
 
+    # Chrome MV3 extension single-use connect codes (5-minute TTL, hashed at rest)
+    @abstractmethod
+    def create_extension_connect_code(
+        self,
+        *,
+        code_hash: str,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        expires_at: datetime,
+        consent_text_version: str = "2026-12-session-v1",
+        campaign_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def consume_extension_connect_code(
+        self,
+        *,
+        code_hash: str,
+        platform_slug: PlatformSlug,
+        now: datetime | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        raise NotImplementedError
+
 
 class InMemoryRepository(TerminatorRepository):
     """In-memory repository for offline tests and local development."""
@@ -727,6 +751,7 @@ class InMemoryRepository(TerminatorRepository):
         self._next_flow_event_id = 1
         self.execution_jobs: dict[UUID, dict[str, Any]] = {}
         self.daily_action_counters: dict[tuple[UUID, PlatformSlug, str], int] = {}
+        self.extension_connect_codes: dict[str, dict[str, Any]] = {}
         self._runtime_lock = Lock()
 
     def list_platforms(self) -> list[SocialPlatformRead]:
@@ -1908,6 +1933,55 @@ class InMemoryRepository(TerminatorRepository):
             new_count = current + 1
             self.daily_action_counters[key] = new_count
             return new_count
+
+    def create_extension_connect_code(
+        self,
+        *,
+        code_hash: str,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        expires_at: datetime,
+        consent_text_version: str = "2026-12-session-v1",
+        campaign_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "id": uuid4(),
+            "code_hash": code_hash,
+            "user_id": user_id,
+            "platform_slug": platform_slug.value,
+            "consent_text_version": consent_text_version,
+            "campaign_id": campaign_id,
+            "expires_at": expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=UTC),
+            "consumed_at": None,
+            "created_at": datetime.now(UTC),
+        }
+        with self._runtime_lock:
+            self.extension_connect_codes[code_hash] = rec
+        return dict(rec)
+
+    def consume_extension_connect_code(
+        self,
+        *,
+        code_hash: str,
+        platform_slug: PlatformSlug,
+        now: datetime | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        check_time = now or datetime.now(UTC)
+        with self._runtime_lock:
+            rec = self.extension_connect_codes.get(code_hash)
+            if rec is None:
+                return "not_found", None
+            if rec["consumed_at"] is not None:
+                return "already_used", None
+            exp = rec["expires_at"]
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=UTC)
+            if exp <= check_time:
+                return "expired", None
+            if rec["platform_slug"] != platform_slug.value:
+                return "wrong_platform", None
+            rec["consumed_at"] = check_time
+            return "ok", dict(rec)
 
 
 class SupabaseRepository(TerminatorRepository):
@@ -3278,3 +3352,57 @@ class SupabaseRepository(TerminatorRepository):
             },
         ).execute()
         return int(resp.data) if resp.data is not None else -1
+
+    def create_extension_connect_code(
+        self,
+        *,
+        code_hash: str,
+        user_id: UUID,
+        platform_slug: PlatformSlug,
+        expires_at: datetime,
+        consent_text_version: str = "2026-12-session-v1",
+        campaign_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        resp = (
+            self._client.table("extension_connect_codes")
+            .insert(
+                {
+                    "code_hash": code_hash,
+                    "user_id": str(user_id),
+                    "platform_slug": platform_slug.value,
+                    "consent_text_version": consent_text_version,
+                    "campaign_id": str(campaign_id) if campaign_id else None,
+                    "expires_at": expires_at.isoformat(),
+                }
+            )
+            .execute()
+        )
+        return dict(resp.data[0])
+
+    def consume_extension_connect_code(
+        self,
+        *,
+        code_hash: str,
+        platform_slug: PlatformSlug,
+        now: datetime | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        _ = now
+        resp = self._client.rpc(
+            "consume_extension_connect_code",
+            {
+                "p_code_hash": code_hash,
+                "p_platform_slug": platform_slug.value,
+            },
+        ).execute()
+        rows = resp.data or []
+        if not rows:
+            return "not_found", None
+        row = rows[0]
+        outcome = str(row.get("outcome", "not_found"))
+        if outcome != "ok":
+            return outcome, None
+        return "ok", {
+            "user_id": UUID(str(row["user_id"])),
+            "campaign_id": UUID(str(row["campaign_id"])) if row.get("campaign_id") else None,
+            "consent_text_version": str(row.get("consent_text_version") or "2026-12-session-v1"),
+        }

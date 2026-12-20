@@ -1,5 +1,8 @@
 """Credential Vault endpoints (Guided browser login connect-session, advanced import fallback, one-click delete)."""
 
+import re
+import secrets
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -25,13 +28,16 @@ from backend.schemas.domain import (
     ConnectSessionStartRequest,
     ConnectSessionStartResponse,
     ConnectSessionStatusResponse,
+    ExtensionConnectCodeRequest,
+    ExtensionConnectCodeResponse,
+    ExtensionSessionImportRequest,
     PlatformSlug,
     SessionExportInstructionsRead,
     SessionImportRequest,
     VaultAccountStatusRead,
 )
 from backend.security.auth import AuthenticatedUser, get_current_user
-from backend.security.encryption import TokenEncryptor
+from backend.security.encryption import TokenEncryptor, sha256_text
 from backend.security.vault import (
     SessionImportValidationError,
     VaultConnectionState,
@@ -201,6 +207,129 @@ async def get_platform_session_export_instructions(
     _user: AuthenticatedUser = Depends(get_current_user),
 ):
     return get_export_instructions(platform)
+
+
+_CONNECT_CODE_TTL_MINUTES = 5
+_CODE_CLEAN_RE = re.compile(r"[^A-Z0-9]")
+
+
+def _generate_extension_code() -> str:
+    raw = secrets.token_hex(8).upper()  # 64 bits of entropy, 16 hex chars
+    return f"{raw[:4]}-{raw[4:8]}-{raw[8:12]}-{raw[12:16]}"
+
+
+def _normalize_extension_code(code: str) -> str:
+    return _CODE_CLEAN_RE.sub("", code.strip().upper())
+
+
+@router.post(
+    "/{platform}/connect-code",
+    response_model=ExtensionConnectCodeResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_extension_connect_code(
+    platform: PlatformSlug,
+    payload: ExtensionConnectCodeRequest | None = None,
+    campaign_id: UUID | None = Query(default=None),
+    user: AuthenticatedUser = Depends(get_current_user),
+    repo: TerminatorRepository = Depends(get_repository),
+    audit: AuditService = Depends(get_audit_service),
+):
+    """Issue a short, single-use, 5-minute code scoped to (user_id, platform) for the Chrome extension."""
+    req = payload or ExtensionConnectCodeRequest()
+    if not req.vault_consent_accepted:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit session storage consent is required to generate a connect code.",
+        )
+    code = _generate_extension_code()
+    code_hash = sha256_text(_normalize_extension_code(code))
+    expires_at = datetime.now(UTC) + timedelta(minutes=_CONNECT_CODE_TTL_MINUTES)
+    repo.create_extension_connect_code(
+        code_hash=code_hash,
+        user_id=user.user_id,
+        platform_slug=platform,
+        expires_at=expires_at,
+        consent_text_version=req.consent_text_version,
+        campaign_id=campaign_id,
+    )
+    audit.log_user_action(
+        user_id=user.user_id,
+        action="vault.extension_code_issued",
+        resource_type="extension_connect_code",
+        resource_id=user.user_id,
+        metadata={"platform": platform.value, "expires_at": expires_at.isoformat()},
+    )
+    return ExtensionConnectCodeResponse(code=code, platform=platform, expires_at=expires_at)
+
+
+@router.post(
+    "/{platform}/import-from-extension",
+    response_model=VaultAccountStatusRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def import_platform_session_from_extension(
+    platform: PlatformSlug,
+    payload: ExtensionSessionImportRequest,
+    settings: Settings = Depends(get_settings),
+    repo: TerminatorRepository = Depends(get_repository),
+    encryptor: TokenEncryptor | None = Depends(get_token_encryptor),
+    session_manager: SessionManager = Depends(get_session_manager),
+    registry: SocialConnectorRegistry = Depends(get_connector_registry),
+    audit: AuditService = Depends(get_audit_service),
+    bus: CampaignEventBus = Depends(get_event_bus),
+):
+    """Primary connect path: redeem a single-use code and validate/probe/store cookies from Chrome."""
+    if encryptor is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="TOKEN_ENCRYPTION_KEY must be configured to encrypt imported sessions.",
+        )
+    normalized = _normalize_extension_code(payload.code)
+    if not normalized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid connect code. Generate a new code in Terminator's Platform Session Vault.",
+        )
+    outcome, code_row = repo.consume_extension_connect_code(
+        code_hash=sha256_text(normalized),
+        platform_slug=platform,
+    )
+    if outcome != "ok" or code_row is None:
+        messages = {
+            "not_found": "Invalid connect code. Generate a new code in Terminator's Platform Session Vault.",
+            "already_used": "This connect code has already been used. Generate a new code in Terminator.",
+            "expired": "This connect code has expired (5-minute limit). Generate a new code in Terminator.",
+            "wrong_platform": (
+                f"This connect code was issued for a different platform, not {platform.value}."
+            ),
+        }
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=messages.get(outcome, "Invalid or unusable connect code."),
+        )
+    try:
+        return await validate_probe_and_store_session(
+            platform=platform,
+            raw_state=payload.storage_state,
+            consent_text_version=str(code_row.get("consent_text_version") or "2026-12-session-v1"),
+            campaign_id=code_row.get("campaign_id"),
+            user_id=code_row["user_id"],
+            settings=settings,
+            repo=repo,
+            encryptor=encryptor,
+            session_manager=session_manager,
+            registry=registry,
+            audit=audit,
+            bus=bus,
+            audit_action="vault.session_imported_extension",
+            filter_to_allowlist=False,
+        )
+    except (SessionImportValidationError, SessionHealthProbeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post(

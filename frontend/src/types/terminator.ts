@@ -91,6 +91,12 @@ export interface SessionExportInstructions {
   steps: string[];
 }
 
+export interface ExtensionConnectCodeResponse {
+  code: string;
+  platform: PlatformSlug;
+  expires_at: string;
+}
+
 export interface BlockedAccountInfo {
   platform: PlatformSlug;
   status: string;

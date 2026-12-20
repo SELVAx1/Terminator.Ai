@@ -57,6 +57,32 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def _extension_cors_middleware(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/v1/accounts/vault/") and path.endswith("/import-from-extension"):
+            override = app.dependency_overrides.get(get_settings)
+            active_settings = override() if callable(override) else settings
+            origin = request.headers.get("origin", "")
+            allowed_ext = active_settings.extension_cors_origin_list
+            is_allowed_ext = bool(origin) and origin in allowed_ext
+            if request.method == "OPTIONS":
+                headers: dict[str, str] = {}
+                if is_allowed_ext:
+                    headers["Access-Control-Allow-Origin"] = origin
+                    headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+                    headers["Access-Control-Allow-Headers"] = "Content-Type"
+                    headers["Access-Control-Allow-Credentials"] = "false"
+                    headers["Vary"] = "Origin"
+                return JSONResponse(status_code=204 if is_allowed_ext else 403, content=None, headers=headers)
+            response = await call_next(request)
+            if is_allowed_ext:
+                response.headers["Access-Control-Allow-Origin"] = origin
+                response.headers["Access-Control-Allow-Credentials"] = "false"
+                response.headers["Vary"] = "Origin"
+            return response
+        return await call_next(request)
+
     @app.exception_handler(Exception)
     async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
         origin = request.headers.get("origin", "")

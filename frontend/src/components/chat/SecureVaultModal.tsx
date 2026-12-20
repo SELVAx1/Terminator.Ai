@@ -1,11 +1,14 @@
 import React, { useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
   KeyRound,
   Loader2,
   Lock,
+  Puzzle,
   Trash2,
   Upload,
   X,
@@ -15,6 +18,7 @@ import { api } from "../../services/api";
 import {
   BrowserSessionStatus,
   ConnectSessionPoll,
+  ExtensionConnectCodeResponse,
   PlatformSlug,
   SessionExportInstructions,
   VaultAccountStatus,
@@ -53,11 +57,16 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Guided browser login state
+  // Primary: Chrome extension single-use connect code state
+  const [extCode, setExtCode] = useState<ExtensionConnectCodeResponse | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  // Third option: Guided browser login state (needs a local visible browser)
   const [activeFlow, setActiveFlow] = useState<ConnectSessionPoll | null>(null);
 
-  // Advanced fallback import state
+  // Secondary: Advanced fallback import state
   const [showAdvancedFallback, setShowAdvancedFallback] = useState(false);
+  const [showGuidedLogin, setShowGuidedLogin] = useState(false);
   const [interactiveBrowserAvailable, setInteractiveBrowserAvailable] = useState(true);
 
   React.useEffect(() => {
@@ -86,6 +95,8 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
   React.useEffect(() => {
     setPlatform(initialPlatform);
     setError(null);
+    setExtCode(null);
+    setCopiedCode(false);
   }, [initialPlatform, isOpen]);
 
   // Fetch export instructions only when advanced fallback drawer is opened
@@ -154,6 +165,38 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
     selectedSession?.session_status === "blocked" &&
     selectedSession.cooldown_until &&
     new Date(selectedSession.cooldown_until).getTime() > Date.now();
+
+  const handleGenerateExtensionCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!consentAccepted) return;
+    setSubmitting(true);
+    setError(null);
+    setCopiedCode(false);
+    try {
+      const issued = await api.createExtensionConnectCode(
+        accessToken,
+        platform,
+        { vault_consent_accepted: true },
+        campaignId
+      );
+      setExtCode(issued);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to generate connect code");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCopyCode = async () => {
+    if (!extCode) return;
+    try {
+      await navigator.clipboard.writeText(extCode.code);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      setCopiedCode(false);
+    }
+  };
 
   const handleStartGuidedConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -300,6 +343,8 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
                   if (!activeFlow || activeFlow.status === "completed") {
                     setPlatform(p.slug);
                     setActiveFlow(null);
+                    setExtCode(null);
+                    setCopiedCode(false);
                   }
                 }}
                 className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 text-xs transition ${
@@ -400,138 +445,109 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
           </div>
         )}
 
-        {/* Active Guided Browser Connect Card */}
-        {activeFlow ? (
-          <div className="mt-4 rounded-xl border border-indigo-500/40 bg-slate-950 p-4 text-xs">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-2.5">
-                {activeFlow.status === "completed" ? (
-                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-                ) : activeFlow.status === "failed" || activeFlow.status === "expired" ? (
-                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-                ) : (
-                  <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-indigo-400" />
-                )}
-                <div>
-                  <div className="font-semibold text-white">
-                    {activeFlow.status === "completed"
-                      ? activeFlow.account_label ?? `${selectedLabel} connected`
-                      : activeFlow.status === "challenge_detected"
-                      ? `Verification challenge open for ${selectedLabel}`
-                      : activeFlow.status === "expired"
-                      ? "Browser login timed out"
-                      : activeFlow.status === "failed"
-                      ? "Connection failed"
-                      : `Browser login window opened for ${selectedLabel}`}
-                  </div>
-                  <p className="mt-1 text-slate-300">{activeFlow.detail}</p>
-                  {activeFlow.status === "completed" && activeFlow.session_expires_at && (
-                    <p className="mt-1 text-emerald-300">
-                      Session expires:{" "}
-                      {new Date(activeFlow.session_expires_at).toLocaleString()}
-                    </p>
+        {/* Primary Path: Connect with browser extension */}
+        <div className="mt-4 rounded-xl border border-indigo-500/40 bg-indigo-500/5 p-4 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-white">
+              <Puzzle className="h-4 w-4 text-indigo-400" />
+              Connect with browser extension
+            </div>
+            <span className="rounded-full bg-indigo-500/20 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
+              Primary · No CAPTCHA
+            </span>
+          </div>
+
+          <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs text-slate-300">
+            <input
+              type="checkbox"
+              checked={consentAccepted}
+              onChange={(e) => setConsentAccepted(e.target.checked)}
+              className="mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-500"
+            />
+            <span>
+              I authorize importing and encrypting my authenticated {selectedLabel} session cookies
+              from my own browser. No password is ever entered or stored.
+            </span>
+          </label>
+
+          {extCode && extCode.platform === platform ? (
+            <div className="mt-3 space-y-2.5 rounded-lg border border-slate-800 bg-slate-950 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <code className="select-all font-mono text-sm font-bold tracking-wider text-emerald-300">
+                  {extCode.code}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyCode()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-100 hover:bg-slate-700"
+                >
+                  {copiedCode ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-400" /> Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" /> Copy
+                    </>
                   )}
-                  {(activeFlow.status === "awaiting_login" ||
-                    activeFlow.status === "challenge_detected") && (
-                    <p className="mt-1 text-[11px] text-slate-400">
-                      Status: <span className="font-mono text-indigo-300">{activeFlow.status}</span>{" "}
-                      · Timeout {new Date(activeFlow.expires_at).toLocaleTimeString()}
-                    </p>
-                  )}
+                </button>
+              </div>
+              <div className="space-y-1 text-[11px] text-slate-300">
+                <p>1. Install the Chrome extension once from the extension/ folder.</p>
+                <p>2. Click {selectedLabel} in the extension popup and paste this code.</p>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span>Single-use · Expires {new Date(extCode.expires_at).toLocaleTimeString()}</span>
+                <button
+                  type="button"
+                  onClick={() => void onUpdated()}
+                  className="font-medium text-indigo-300 hover:text-indigo-200"
+                >
+                  Refresh Status
+                </button>
+              </div>
+            </div>
+          ) : (
+            <form onSubmit={(e) => void handleGenerateExtensionCode(e)} className="mt-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                  <Lock className="h-3 w-3" /> Fernet-encrypted · 5-min single-use code
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCloseModal}
+                    className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!consentAccepted || submitting}
+                    className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    {submitting ? "Generating..." : `Get ${selectedLabel} Code`}
+                  </button>
                 </div>
               </div>
-              <a
-                href={activeFlow.login_url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex shrink-0 items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
-              >
-                {selectedLabel} <ExternalLink className="h-3 w-3" />
-              </a>
+            </form>
+          )}
+
+          {error && (
+            <div className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+              {error}
             </div>
+          )}
+        </div>
 
-            <div className="mt-3 flex justify-end gap-2">
-              {activeFlow.status === "awaiting_login" ||
-              activeFlow.status === "challenge_detected" ? (
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => void handleCancelFlow()}
-                  className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-1.5 font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
-                >
-                  Cancel
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setActiveFlow(null)}
-                  className="rounded-lg border border-slate-700 px-3.5 py-1.5 font-medium text-slate-200 hover:bg-slate-800"
-                >
-                  Done
-                </button>
-              )}
-            </div>
-          </div>
-        ) : !interactiveBrowserAvailable ? (
-          <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-200">
-            Guided browser login is not available on this headless server. Use the exported{" "}
-            <span className="font-mono">storageState</span> JSON import section below to connect{" "}
-            {selectedLabel}.
-          </div>
-        ) : (
-          <form onSubmit={(e) => void handleStartGuidedConnect(e)} className="mt-4 space-y-3">
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={consentAccepted}
-                onChange={(e) => setConsentAccepted(e.target.checked)}
-                className="mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-500"
-              />
-              <span>
-                I authorize opening an isolated browser window on this machine to capture and
-                encrypt my authenticated {selectedLabel} session. No password is ever entered or
-                stored.
-              </span>
-            </label>
-
-            {error && (
-              <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
-                {error}
-              </div>
-            )}
-
-            <div className="flex items-center justify-between pt-1">
-              <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
-                <Lock className="h-3 w-3" /> Isolated 0700 profile · Fernet-encrypted session
-              </span>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={handleCloseModal}
-                  className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
-                >
-                  Close
-                </button>
-                <button
-                  type="submit"
-                  disabled={!consentAccepted || submitting}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
-                >
-                  {submitting ? "Opening Browser..." : `Connect ${selectedLabel}`}
-                </button>
-              </div>
-            </div>
-          </form>
-        )}
-
-        {/* Secondary Advanced Fallback (export-instructions + import-session) */}
+        {/* Secondary Fallback: Manual storageState JSON import */}
         <details
-          className="mt-5 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs"
+          className="mt-4 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs"
           open={showAdvancedFallback}
           onToggle={(e) => setShowAdvancedFallback((e.target as HTMLDetailsElement).open)}
         >
-          <summary className="cursor-pointer font-medium text-slate-400 hover:text-slate-200">
-            Advanced Fallback: Manual storageState JSON Import
+          <summary className="cursor-pointer font-medium text-slate-300 hover:text-white">
+            Advanced: import storageState JSON
           </summary>
 
           {instructions && (
@@ -587,6 +603,112 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
               </button>
             </div>
           </form>
+        </details>
+
+        {/* Third Option: Guided browser login (requires local visible browser) */}
+        <details
+          className="mt-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs"
+          open={showGuidedLogin || Boolean(activeFlow)}
+          onToggle={(e) => setShowGuidedLogin((e.target as HTMLDetailsElement).open)}
+        >
+          <summary className="cursor-pointer font-medium text-slate-400 hover:text-slate-200">
+            Guided browser login (needs a local visible browser)
+          </summary>
+
+          {activeFlow ? (
+            <div className="mt-3 rounded-xl border border-indigo-500/40 bg-slate-950 p-4 text-xs">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  {activeFlow.status === "completed" ? (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                  ) : activeFlow.status === "failed" || activeFlow.status === "expired" ? (
+                    <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  ) : (
+                    <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-indigo-400" />
+                  )}
+                  <div>
+                    <div className="font-semibold text-white">
+                      {activeFlow.status === "completed"
+                        ? activeFlow.account_label ?? `${selectedLabel} connected`
+                        : activeFlow.status === "challenge_detected"
+                        ? `Verification challenge open for ${selectedLabel}`
+                        : activeFlow.status === "expired"
+                        ? "Browser login timed out"
+                        : activeFlow.status === "failed"
+                        ? "Connection failed"
+                        : `Browser login window opened for ${selectedLabel}`}
+                    </div>
+                    <p className="mt-1 text-slate-300">{activeFlow.detail}</p>
+                    {activeFlow.status === "completed" && activeFlow.session_expires_at && (
+                      <p className="mt-1 text-emerald-300">
+                        Session expires:{" "}
+                        {new Date(activeFlow.session_expires_at).toLocaleString()}
+                      </p>
+                    )}
+                    {(activeFlow.status === "awaiting_login" ||
+                      activeFlow.status === "challenge_detected") && (
+                      <p className="mt-1 text-[11px] text-slate-400">
+                        Status:{" "}
+                        <span className="font-mono text-indigo-300">{activeFlow.status}</span> ·
+                        Timeout {new Date(activeFlow.expires_at).toLocaleTimeString()}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <a
+                  href={activeFlow.login_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex shrink-0 items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
+                >
+                  {selectedLabel} <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+
+              <div className="mt-3 flex justify-end gap-2">
+                {activeFlow.status === "awaiting_login" ||
+                activeFlow.status === "challenge_detected" ? (
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void handleCancelFlow()}
+                    className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-1.5 font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setActiveFlow(null)}
+                    className="rounded-lg border border-slate-700 px-3.5 py-1.5 font-medium text-slate-200 hover:bg-slate-800"
+                  >
+                    Done
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : !interactiveBrowserAvailable ? (
+            <div className="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+              Guided browser login is not available on this headless server. Use the browser
+              extension above or import a <span className="font-mono">storageState</span> JSON.
+            </div>
+          ) : (
+            <form onSubmit={(e) => void handleStartGuidedConnect(e)} className="mt-3 space-y-2.5">
+              <p className="text-[11px] text-slate-400">
+                Opens an isolated visible Chrome window on this machine. Requires a local desktop
+                display and may encounter platform verification challenges.
+              </p>
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={!consentAccepted || submitting}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                >
+                  {submitting ? "Opening Browser..." : `Open Local Browser for ${selectedLabel}`}
+                </button>
+              </div>
+            </form>
+          )}
         </details>
       </div>
     </div>

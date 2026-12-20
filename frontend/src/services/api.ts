@@ -5,6 +5,7 @@ import {
   CampaignMessage,
   ConnectSessionPoll,
   ConnectSessionStart,
+  ExtensionConnectCodeResponse,
   FailedItemInfo,
   Footprint,
   FrameworkComparisonReport,
@@ -84,6 +85,22 @@ export const api = {
     request<SessionExportInstructions[]>("/accounts/vault/export-instructions", token),
   getPlatformExportInstructions: (token: string, platform: PlatformSlug) =>
     request<SessionExportInstructions>(`/accounts/vault/export-instructions/${platform}`, token),
+  createExtensionConnectCode: (
+    token: string,
+    platform: PlatformSlug,
+    payload: { vault_consent_accepted: boolean; consent_text_version?: string },
+    campaignId?: string
+  ) => {
+    const qs = campaignId ? `?campaign_id=${encodeURIComponent(campaignId)}` : "";
+    return request<ExtensionConnectCodeResponse>(
+      `/accounts/vault/${platform}/connect-code${qs}`,
+      token,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
   importSession: (
     token: string,
     platform: PlatformSlug,

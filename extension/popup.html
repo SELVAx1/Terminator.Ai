@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Terminator Session Connector</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="card">
+      <div class="header">
+        <h1>Terminator Connector</h1>
+        <a id="optionsLink" class="settings-link" href="#">Settings</a>
+      </div>
+      <p class="subtitle">
+        Paste your single-use connect code from Terminator, then click the platform you are signed into.
+      </p>
+
+      <label for="connectCode">Connect code</label>
+      <input
+        id="connectCode"
+        type="text"
+        placeholder="XXXX-XXXX-XXXX-XXXX"
+        autocomplete="off"
+        spellcheck="false"
+      />
+
+      <div class="platforms">
+        <button type="button" data-platform="twitter">Twitter (X)</button>
+        <button type="button" data-platform="instagram">Instagram</button>
+        <button type="button" data-platform="facebook">Facebook</button>
+        <button type="button" data-platform="reddit">Reddit</button>
+      </div>
+
+      <div id="status" class="status" role="status" aria-live="polite"></div>
+      <div id="apiTarget" class="footer"></div>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

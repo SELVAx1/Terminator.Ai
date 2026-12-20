@@ -623,6 +623,7 @@ def test_supabase_migrations_idempotent_and_consistent():
         "0011_daily_action_counters.sql",
         "0012_backfill_campaign_live_platforms.sql",
         "0013_verification_results_upsert.sql",
+        "0014_extension_connect_codes.sql",
     ]
     sql_0001 = (mig_dir / "0001_initial_schema.sql").read_text(encoding="utf-8")
     sql_0002 = (mig_dir / "0002_rls_policies.sql").read_text(encoding="utf-8")

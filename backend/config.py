@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     app_host: str = "0.0.0.0"
     app_port: int = 8000
     cors_origins: str = "http://localhost:5173"
+    # Comma-separated chrome-extension://<id> origins permitted for /import-from-extension (credentials off).
+    extension_cors_origins: str = ""
 
     # Security & Vault Encryption
     token_encryption_key: str = ""
@@ -52,6 +54,18 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def extension_cors_origin_list(self) -> list[str]:
+        combined = [
+            *(origin.strip() for origin in self.extension_cors_origins.split(",") if origin.strip()),
+            *(
+                origin
+                for origin in self.cors_origin_list
+                if origin.startswith("chrome-extension://")
+            ),
+        ]
+        return list(dict.fromkeys(combined))
 
 
 @lru_cache

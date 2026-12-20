@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Terminator Connector Settings</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body style="width: 420px; margin: 40px auto;">
+    <div class="card" style="border: 1px solid #334155; border-radius: 12px;">
+      <h1 style="margin-bottom: 8px;">Terminator Connector Settings</h1>
+      <p class="subtitle">
+        Cookies are sent <strong>only</strong> to the API base URL configured below. No analytics,
+        no third-party calls, and no remote code.
+      </p>
+
+      <form id="settingsForm">
+        <label for="apiBaseUrl">Terminator API base URL</label>
+        <input
+          id="apiBaseUrl"
+          type="url"
+          required
+          placeholder="http://localhost:8000"
+        />
+        <button class="primary-btn" type="submit">Save Settings</button>
+      </form>
+
+      <div id="status" class="status" role="status" aria-live="polite"></div>
+    </div>
+    <script src="options.js"></script>
+  </body>
+</html>
