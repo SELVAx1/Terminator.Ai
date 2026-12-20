@@ -448,6 +448,9 @@ async def approve_card_and_execute(
                     "last_error": str(exc),
                 },
             )
+        finally:
+            for slug in touched_platforms:
+                gateway.close_session(user.user_id, slug)
 
     task = asyncio.create_task(_run_job())
     _BACKGROUND_JOBS.add(task)

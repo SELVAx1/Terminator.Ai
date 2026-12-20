@@ -547,6 +547,18 @@ class SessionManager:
                 with contextlib.suppress(OSError):
                     tmp_tar_path.unlink(missing_ok=True)
 
+    def encrypt_persistent_profile_idle(
+        self, user_id: UUID, platform: PlatformSlug, profile_dir: Path
+    ) -> bool:
+        """Public wrapper to encrypt idle session files between sessions."""
+        return self._encrypt_persistent_profile_idle(user_id, platform, profile_dir)
+
+    def restore_persistent_profile_if_encrypted(
+        self, user_id: UUID, platform: PlatformSlug, profile_dir: Path
+    ) -> None:
+        """Public wrapper to restore an idle-encrypted persistent profile before launch."""
+        self._restore_persistent_profile_if_encrypted(user_id, platform, profile_dir)
+
     def wipe_persistent_profile(
         self,
         user_id: UUID,

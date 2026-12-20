@@ -230,3 +230,94 @@ def test_wipe_persistent_profile_rejects_invalid_trigger(tmp_path: Path):
     user_id = uuid4()
     with pytest.raises(ValueError, match="trigger"):
         mgr.wipe_persistent_profile(user_id, PlatformSlug.TWITTER, trigger="scrape_failed")  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_connect_flow_restores_encrypted_profile_and_encrypts_on_complete(tmp_path: Path):
+    from backend.config import Settings
+    from backend.integrations.social_media.browser.selectors import INSTAGRAM_SELECTORS
+    from backend.integrations.social_media.registry import SocialConnectorRegistry
+    from backend.services.audit_service import AuditService
+    from backend.services.connect_session_service import ConnectSessionService
+    from backend.services.event_bus import CampaignEventBus
+
+    key = Fernet.generate_key().decode("utf-8")
+    enc = TokenEncryptor(key)
+    repo = InMemoryRepository()
+    mgr = SessionManager(repo=repo, profile_root=tmp_path, encryptor=enc)
+    user_id = uuid4()
+    platform = PlatformSlug.INSTAGRAM
+    pdir = mgr.persistent_profile_path(user_id, platform, create=True)
+    _populate_profile(pdir)
+
+    mgr.close_session(user_id, platform)
+    assert not pdir.exists()
+    assert mgr._encrypted_archive_path(pdir).exists()
+
+    saw_restored_file_at_launch: list[bool] = []
+
+    class _FakeConnectPage:
+        url = INSTAGRAM_SELECTORS.login_url
+
+        async def check_reachability(self, _url: str) -> bool:
+            return True
+
+        async def goto(self, url: str) -> None:
+            self.url = url
+
+        async def has_selector(self, _sel: str) -> bool:
+            return False
+
+        async def get_context_cookies(self) -> list[dict]:
+            return [
+                {
+                    "name": "sessionid",
+                    "value": "ig-sess-ok",
+                    "domain": ".instagram.com",
+                    "path": "/",
+                    "expires": (datetime.now(UTC) + timedelta(days=30)).timestamp(),
+                    "httpOnly": True,
+                }
+            ]
+
+        async def close(self) -> None:
+            return None
+
+    def _visible_factory(launched_dir: Path):
+        saw_restored_file_at_launch.append((launched_dir / "Default" / "Network" / "Cookies").is_file())
+        return _FakeConnectPage()
+
+    mgr._visible_page_factory = _visible_factory
+    settings = Settings(
+        app_env="test",
+        supabase_url="",
+        supabase_service_role_key="",
+        token_encryption_key=key,
+        browser_headless=False,
+    )
+    svc = ConnectSessionService()
+    started = await svc.start_flow(
+        user_id=user_id,
+        platform=platform,
+        consent_text_version="v1",
+        campaign_id=None,
+        settings=settings,
+        session_manager=mgr,
+    )
+    assert saw_restored_file_at_launch == [True], "Encrypted profile was NOT restored before launch!"
+
+    polled = await svc.poll_flow(
+        user_id=user_id,
+        platform=platform,
+        flow_id=started.flow_id,
+        settings=settings,
+        repo=repo,
+        encryptor=enc,
+        session_manager=mgr,
+        registry=SocialConnectorRegistry(),
+        audit=AuditService(repo),
+        bus=CampaignEventBus(),
+    )
+    assert polled.status == "completed"
+    assert not pdir.exists()
+    assert mgr._encrypted_archive_path(pdir).exists()

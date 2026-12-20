@@ -84,6 +84,13 @@ class ToolGateway:
         if sessions is not None and hasattr(sessions, "record_clean_run_if_needed"):
             sessions.record_clean_run_if_needed(user_id, platform_slug)
 
+    def close_session(self, user_id: UUID, platform_slug: PlatformSlug) -> None:
+        """Close the active browser session and encrypt idle persistent profile cookies."""
+        conn = self._connectors.get(platform_slug)
+        sessions = getattr(conn, "_sessions", None)
+        if sessions is not None and hasattr(sessions, "close_session"):
+            sessions.close_session(user_id, platform_slug)
+
     def resolve_campaign_platform_mode(
         self,
         *,

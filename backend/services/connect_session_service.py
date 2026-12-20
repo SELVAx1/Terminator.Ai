@@ -414,7 +414,9 @@ class ConnectSessionService:
         if settings.browser_headless or factory is None:
             raise InteractiveBrowserUnavailableError(platform)
 
-        profile_dir = session_manager.persistent_profile_path(user_id, platform)
+        profile_dir = session_manager.persistent_profile_path(user_id, platform, create=False)
+        session_manager.restore_persistent_profile_if_encrypted(user_id, platform, profile_dir)
+        profile_dir.mkdir(parents=True, exist_ok=True)
         logger.info(
             "connect_session start platform=%s profile_path=%s",
             platform.value,
@@ -723,6 +725,8 @@ class ConnectSessionService:
         if flow.lock is not None:
             flow.lock.release()
             flow.lock = None
+        if flow.profile_dir is not None and flow.profile_dir.exists():
+            session_manager.encrypt_persistent_profile_idle(user_id, platform, flow.profile_dir)
 
         # Never write credential_vault without a verified platform session cookie
         recheck_ok, recheck_reason = has_valid_session_cookie(
