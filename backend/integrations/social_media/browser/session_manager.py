@@ -996,9 +996,29 @@ class SessionManager:
                 del code
         return page
 
-    def check_and_consume_action_budget(self, user_id: UUID, platform: PlatformSlug) -> None:
-        """Enforce cooldown guard and persistent per-account per-day destructive action cap."""
+    def assert_budget_available(self, user_id: UUID, platform: PlatformSlug) -> None:
+        """Pre-flight read-only check verifying cooldown and both budget caps without consuming."""
         self.assert_not_blocked(user_id, platform)
+        effective_cap = min(self._max_actions_per_session, self._daily_cap)
+        if self._repo.get_daily_action_count(user_id, platform) >= effective_cap:
+            raise SessionBudgetExceededError(
+                f"Daily destructive action cap ({effective_cap}) reached for {platform.value}."
+            )
+        vault_row = self._repo.get_vault_status(user_id, platform)
+        if vault_row is not None and vault_row.daily_actions_count >= self._daily_cap:
+            raise SessionBudgetExceededError(
+                f"Vault daily action cap ({self._daily_cap}) reached for {platform.value}."
+            )
+
+    def check_and_consume_action_budget(self, user_id: UUID, platform: PlatformSlug) -> None:
+        """Enforce cooldown guard and BOTH vault and daily destructive action caps (no suppression)."""
+        self.assert_not_blocked(user_id, platform)
+        # Check & increment vault cap BEFORE consuming daily_action_counters so a vault-cap
+        # rejection never leaves daily_action_counters permanently incremented.
+        try:
+            self._repo.increment_vault_daily_actions(user_id, platform, self._daily_cap)
+        except PermissionError as exc:
+            raise SessionBudgetExceededError(str(exc)) from exc
         effective_cap = min(self._max_actions_per_session, self._daily_cap)
         new_count = self._repo.increment_daily_action_count(user_id, platform, effective_cap)
         if new_count < 0:
@@ -1006,8 +1026,6 @@ class SessionManager:
                 f"Daily destructive action cap ({effective_cap}) reached for {platform.value}."
             )
         sess = self._repo.get_browser_session(user_id, platform)
-        with contextlib.suppress(PermissionError):
-            self._repo.increment_vault_daily_actions(user_id, platform, self._daily_cap)
         self._repo.upsert_browser_session(
             user_id=user_id,
             platform_slug=platform,

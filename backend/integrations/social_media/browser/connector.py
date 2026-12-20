@@ -536,7 +536,7 @@ class BrowserSessionConnector(SocialConnector):
             )
 
         try:
-            self._sessions.check_and_consume_action_budget(user_id, self.platform_slug)
+            self._sessions.assert_budget_available(user_id, self.platform_slug)
         except SessionBlockedError as exc:
             return DeletionAttemptResult(
                 success=False,
@@ -622,6 +622,16 @@ class BrowserSessionConnector(SocialConnector):
                 success=False,
                 error_code="confirmation_signal_timeout",
                 status_note="Deletion confirmation signal not observed; treated as FAILED.",
+            )
+
+        # Consume daily/vault action budget only after deletion confirmation succeeds.
+        try:
+            self._sessions.check_and_consume_action_budget(user_id, self.platform_slug)
+        except (SessionBudgetExceededError, PermissionError) as exc:
+            return DeletionAttemptResult(
+                success=True,
+                external_request_id=external_item_id,
+                status_note=f"3-step UI deletion confirmed (budget notice: {exc}).",
             )
 
         return DeletionAttemptResult(
