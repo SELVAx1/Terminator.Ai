@@ -103,24 +103,6 @@ def filter_captured_storage_state(
     return {"cookies": filtered_cookies, "origins": filtered_origins}
 
 
-def has_required_auth_cookies(platform: PlatformSlug, raw_state: dict[str, Any]) -> bool:
-    """Return True only when all required platform auth cookies exist with non-empty values."""
-    spec = PLATFORM_SESSION_SPECS[platform]
-    raw_cookies = raw_state.get("cookies") if isinstance(raw_state, dict) else []
-    cookie_values: dict[str, str] = {}
-    for entry in raw_cookies or []:
-        if not isinstance(entry, dict):
-            continue
-        domain = str(entry.get("domain", "")).strip().lower()
-        if domain not in spec.allowed_domains:
-            continue
-        name = str(entry.get("name", "")).strip()
-        val = str(entry.get("value", "")).strip()
-        if name and val:
-            cookie_values[name] = val
-    return all(cookie_values.get(req) for req in spec.required_cookies)
-
-
 async def validate_probe_and_store_session(
     *,
     platform: PlatformSlug,

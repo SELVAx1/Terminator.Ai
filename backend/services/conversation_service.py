@@ -27,7 +27,6 @@ from backend.schemas.domain import (
     MessageType,
     PlatformSlug,
     RemovalStrategy,
-    VerificationOutcome,
 )
 from backend.security.encryption import TokenEncryptor
 from backend.security.sanitization import redact_secrets, sanitize_challenge_url
@@ -1236,17 +1235,3 @@ class ConversationService:
             )
 
         return emitted
-
-
-def build_verification_counts(verifications: list[Any]) -> dict[str, int]:
-    return {
-        "confirmed_removals": sum(
-            1 for v in verifications if v.outcome == VerificationOutcome.CONFIRMED_REMOVED
-        ),
-        "publicly_inaccessible": sum(
-            1 for v in verifications if v.outcome == VerificationOutcome.PUBLICLY_INACCESSIBLE
-        ),
-        "inconclusive": sum(
-            1 for v in verifications if v.outcome == VerificationOutcome.INCONCLUSIVE
-        ),
-    }

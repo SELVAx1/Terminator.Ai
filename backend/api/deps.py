@@ -60,15 +60,6 @@ def get_token_encryptor(settings: Settings = Depends(get_settings)) -> TokenEncr
     return TokenEncryptor(settings.token_encryption_key)
 
 
-def get_credential_provider(
-    repo: TerminatorRepository = Depends(get_repository),
-    encryptor: TokenEncryptor | None = Depends(get_token_encryptor),
-) -> CredentialProvider | None:
-    if encryptor is None:
-        return None
-    return CredentialProvider(repo=repo, encryptor=encryptor)
-
-
 def _display_hint_available() -> bool:
     """Cheap pre-check for interactive desktop availability (launch still try/excepts)."""
     import os
