@@ -31,4 +31,5 @@ TWITTER_SELECTORS = PlatformSelectorConfig(
     confirm_delete_button='[data-testid="confirmationSheetConfirm"]',
     deletion_confirmed_indicator='text="Your post was deleted"',
     authenticated_handle_selector='a[data-testid="AppTabBar_Profile_Link"]',
+    profile_url_template="https://x.com/{handle}",
 )

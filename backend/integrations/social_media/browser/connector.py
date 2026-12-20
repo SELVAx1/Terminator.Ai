@@ -7,6 +7,7 @@ import weakref
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 import httpx
@@ -28,6 +29,7 @@ from backend.integrations.social_media.browser.session_manager import (
 from backend.schemas.domain import (
     LoginOutcome,
     LoginResult,
+    PlatformSlug,
     VerificationOutcome,
 )
 from backend.security.sanitization import sanitize_challenge_url
@@ -40,6 +42,52 @@ from backend.security.vault import (
 from backend.services.classification_service import canonicalize_handle
 
 logger = logging.getLogger(__name__)
+
+_NON_PROFILE_PATH_PREFIXES: tuple[str, ...] = (
+    "/home",
+    "/explore",
+    "/reels",
+    "/discover",
+    "/for-you",
+    "/r/popular",
+    "/r/all",
+    "/i/",
+    "/accounts/",
+    "/direct/",
+)
+
+
+def _is_feed_or_explore_url(url: str) -> bool:
+    """Return True if url points to a home feed, explore page, or non-profile root."""
+    if not url:
+        return True
+    parsed = urlparse(url.strip())
+    path = (parsed.path or "").lower()
+    if path in ("", "/"):
+        return True
+    return any(path == p.rstrip("/") or path.startswith(p) for p in _NON_PROFILE_PATH_PREFIXES)
+
+
+def _extract_cookie_value(
+    cookies: list[dict[str, Any]],
+    *,
+    name: str,
+    domain_suffix: str,
+) -> str | None:
+    target_name = name.lower()
+    target_domain = domain_suffix.lower().lstrip(".")
+    for c in cookies:
+        if not isinstance(c, dict):
+            continue
+        c_name = str(c.get("name", "")).strip().lower()
+        if c_name != target_name:
+            continue
+        c_domain = str(c.get("domain", "")).strip().lower().lstrip(".")
+        if c_domain == target_domain or c_domain.endswith(f".{target_domain}"):
+            val = str(c.get("value", "")).strip()
+            if val:
+                return val
+    return None
 
 
 class BrowserChallengeError(RuntimeError):
@@ -426,6 +474,44 @@ class BrowserSessionConnector(SocialConnector):
             return await page.extract_profile_items(username=username, profile_url=profile_url)
         return []
 
+    def _build_own_profile_url(self, handle: str) -> str:
+        clean = handle.lstrip("@").strip("/")
+        if self.platform_slug == PlatformSlug.FACEBOOK and clean.startswith("id="):
+            fb_id = clean[3:]
+            return f"https://www.facebook.com/profile.php?id={fb_id}"
+        if self.selectors.profile_url_template:
+            return self.selectors.profile_url_template.format(handle=clean)
+        home = self.selectors.home_url.rstrip("/")
+        return f"{home}/{clean}"
+
+    def _url_matches_profile(self, url: str, handle: str) -> bool:
+        return canonicalize_handle(url, self.platform_slug) == handle
+
+    async def _resolve_handle_from_cookies(self, page: Any) -> str | None:
+        if self.platform_slug != PlatformSlug.INSTAGRAM:
+            return None
+        if not hasattr(page, "lookup_handle_by_user_id"):
+            return None
+        cookies: list[dict[str, Any]] = []
+        if hasattr(page, "get_context_cookies"):
+            try:
+                cookies = await page.get_context_cookies()
+            except (RuntimeError, TimeoutError, ValueError, OSError):
+                cookies = []
+        elif getattr(page, "hydrated_cookies", None):
+            cookies = list(getattr(page, "hydrated_cookies", []))
+        ds_user_id = _extract_cookie_value(
+            cookies,
+            name="ds_user_id",
+            domain_suffix="instagram.com",
+        )
+        if not ds_user_id:
+            return None
+        try:
+            return await page.lookup_handle_by_user_id("instagram", ds_user_id)
+        except (RuntimeError, TimeoutError, ValueError, OSError, TypeError):
+            return None
+
     async def _resolve_authenticated_handle(self, user_id: UUID, page: Any) -> str | None:
         """Read and cache the logged-in account handle once per active session."""
         key = (user_id, self.slug)
@@ -435,7 +521,9 @@ class BrowserSessionConnector(SocialConnector):
             if cached_ref is not None and cached_ref() is page:
                 return cached_handle
 
-        raw_handle: str | None = None
+        source = "unknown"
+        handle: str | None = None
+
         if hasattr(page, "get_authenticated_handle"):
             fn = page.get_authenticated_handle
             try:
@@ -446,13 +534,28 @@ class BrowserSessionConnector(SocialConnector):
                     raw_handle = await fn()
             except (RuntimeError, TimeoutError, ValueError, OSError, TypeError):
                 raw_handle = None
+            handle = canonicalize_handle(raw_handle, self.platform_slug)
+            if handle is not None:
+                source = "nav_profile_link"
 
-        handle = canonicalize_handle(raw_handle, self.platform_slug)
-        if handle is None and key not in self._logged_missing_handle:
+        if handle is None:
+            raw_cookie_handle = await self._resolve_handle_from_cookies(page)
+            handle = canonicalize_handle(raw_cookie_handle, self.platform_slug)
+            if handle is not None:
+                source = "cookie_ds_user_id"
+        if handle is not None:
+            logger.info(
+                "Resolved authenticated handle platform=%s user_id=%s handle=%s source=%s",
+                self.slug,
+                user_id,
+                handle,
+                source,
+            )
+        elif key not in self._logged_missing_handle:
             self._logged_missing_handle.add(key)
             logger.warning(
-                "Could not read authenticated handle for platform=%s user_id=%s; "
-                "feed items will require manual review.",
+                "Could not resolve authenticated handle for platform=%s user_id=%s; "
+                "failing closed with zero discovery.",
                 self.slug,
                 user_id,
             )
@@ -483,22 +586,83 @@ class BrowserSessionConnector(SocialConnector):
                 auth.url,
             )
 
-        if hasattr(page, "extract_feed_items"):
-            logged_in_handle = await self._resolve_authenticated_handle(user_id, page)
-            items = await page.extract_feed_items(max_items=max_items)
-            return [
+        logged_in_handle = await self._resolve_authenticated_handle(user_id, page)
+        if not logged_in_handle:
+            raise BrowserChallengeError(
+                LoginOutcome.FAILED,
+                (
+                    f"Could not resolve authenticated account handle for {self.selectors.display_name}. "
+                    "Discovery aborted to prevent enumerating another account's feed."
+                ),
+                auth.url,
+            )
+
+        own_profile_url = self._build_own_profile_url(logged_in_handle)
+        if _is_feed_or_explore_url(own_profile_url):
+            raise BrowserChallengeError(
+                LoginOutcome.FAILED,
+                (
+                    f"Discovery aborted: resolved target URL for {self.selectors.display_name} "
+                    "is a feed or explore page, not a user profile."
+                ),
+                auth.url,
+            )
+
+        await page.goto(own_profile_url)
+        if hasattr(page, "refresh_url"):
+            await page.refresh_url()
+        cur_url = str(getattr(page, "url", "") or "")
+        if (
+            cur_url
+            and cur_url != "about:blank"
+            and (
+                _is_feed_or_explore_url(cur_url)
+                or not self._url_matches_profile(cur_url, logged_in_handle)
+            )
+        ):
+            raise BrowserChallengeError(
+                LoginOutcome.FAILED,
+                (
+                    f"Discovery aborted: browser landed on {sanitize_challenge_url(cur_url)} "
+                    f"instead of {self.selectors.display_name} profile @{logged_in_handle}."
+                ),
+                sanitize_challenge_url(cur_url),
+            )
+
+        if not hasattr(page, "extract_feed_items"):
+            return []
+
+        items = await page.extract_feed_items(max_items=max_items)
+        scoped: list[DiscoveredItem] = []
+        for item in items:
+            item_owner = canonicalize_handle(
+                item.author_handle, self.platform_slug
+            ) or canonicalize_handle(item.source_url, self.platform_slug)
+            if item_owner != logged_in_handle:
+                logger.warning(
+                    "Discarding item outside authenticated account scope "
+                    "platform=%s user_id=%s expected_handle=%s item_owner=%s url=%s",
+                    self.slug,
+                    user_id,
+                    logged_in_handle,
+                    item_owner or "unknown",
+                    sanitize_challenge_url(item.source_url),
+                )
+                continue
+            scoped.append(
                 item.model_copy(
                     update={
+                        "author_handle": item.author_handle or logged_in_handle,
                         "metadata": {
                             **item.metadata,
                             "from_authenticated_feed": True,
                             "authenticated_session_handle": logged_in_handle,
-                        }
+                            "owner_handle": logged_in_handle,
+                        },
                     }
                 )
-                for item in items
-            ]
-        return []
+            )
+        return scoped
 
     async def delete_content(
         self,

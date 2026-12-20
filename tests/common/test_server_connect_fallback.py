@@ -255,15 +255,31 @@ async def test_import_session_works_headless_and_unreadable_handle_fails_closed(
     assert row["session_expires_at"] is not None
     assert row["last_verified_at"] is not None
 
-    # Per Item 1: imported session with unreadable handle MUST fail closed to REQUIRES_USER_REVIEW
+    # Discovery must fail closed when the authenticated handle cannot be resolved
+    from backend.integrations.social_media.browser.connector import BrowserChallengeError
+
     connector = reg.get(PlatformSlug.INSTAGRAM)
     assert connector is not None
-    items = await connector.discover_content(user_id=user_id, max_items=10)
-    assert len(items) == 1
+    with pytest.raises(BrowserChallengeError) as exc_info:
+        await connector.discover_content(user_id=user_id, max_items=10)
+    assert "handle" in str(exc_info.value).lower()
+
+    # Defense-in-depth: classification layer also fails closed to REQUIRES_USER_REVIEW
     plat = repo.get_platform_by_slug(PlatformSlug.INSTAGRAM)
     assert plat is not None
+    from backend.integrations.social_media.base import DiscoveredItem
+    from backend.schemas.domain import ContentType
+
+    sample_item = DiscoveredItem(
+        external_item_id="ig-1",
+        content_type=ContentType.POST,
+        source_url="https://www.instagram.com/p/ABC/",
+        text_content="Unscoped item",
+        author_handle=None,
+        metadata={"from_authenticated_feed": True, "authenticated_session_handle": None},
+    )
     cls, score, signals = match_user_identity(
-        item=items[0],
+        item=sample_item,
         identity_profiles=[],
         vault_accounts=repo.list_vault_statuses(user_id),
         platform_id=plat.id,

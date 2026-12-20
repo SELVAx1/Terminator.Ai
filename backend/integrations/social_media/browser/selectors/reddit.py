@@ -29,4 +29,5 @@ REDDIT_SELECTORS = PlatformSelectorConfig(
     confirm_delete_button='button:has-text("Delete")',
     deletion_confirmed_indicator='text="Post deleted"',
     authenticated_handle_selector='a[href^="/user/"][slot="profile"], #USER_DROPDOWN_ID a[href^="/user/"]',
+    profile_url_template="https://www.reddit.com/user/{handle}/",
 )

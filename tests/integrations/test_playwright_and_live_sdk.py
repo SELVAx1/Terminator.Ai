@@ -34,6 +34,11 @@ class _FakeLocator:
     async def count(self) -> int:
         return 1 if self._selector in self._page.present_selectors else 0
 
+    async def get_attribute(self, name: str) -> str | None:
+        if name == "href" and self._selector == TWITTER_SELECTORS.authenticated_handle_selector:
+            return "https://x.com/alex_pw"
+        return None
+
     async def fill(self, value: str, timeout: int = 15_000) -> None:
         _ = timeout
         self._page.filled.append((self._selector, value))
@@ -134,6 +139,7 @@ class _FakeContext:
         self.cookies.extend(cookies)
         if cookies and hasattr(self.pages[0], "present_selectors"):
             self.pages[0].present_selectors.add(TWITTER_SELECTORS.authenticated_indicator)
+            self.pages[0].present_selectors.add(TWITTER_SELECTORS.authenticated_handle_selector)
 
     async def add_init_script(self, script: str) -> None:
         self.init_scripts.append(script)

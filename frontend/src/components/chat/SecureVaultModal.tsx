@@ -60,6 +60,7 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
   // Primary: Chrome extension single-use connect code state
   const [extCode, setExtCode] = useState<ExtensionConnectCodeResponse | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const extBaselineVerifiedRef = React.useRef<string | null>(null);
 
   // Third option: Guided browser login state (needs a local visible browser)
   const [activeFlow, setActiveFlow] = useState<ConnectSessionPoll | null>(null);
@@ -150,6 +151,50 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
     };
   }, [accessToken, activeFlow, isOpen, onUpdated]);
 
+  // Poll vault state every 2 seconds while waiting for the browser extension to redeem a code
+  React.useEffect(() => {
+    if (!isOpen || !extCode || extCode.platform !== platform) return;
+    const expiryMs = new Date(extCode.expires_at).getTime();
+    const targetPlatform = extCode.platform;
+    let stopped = false;
+
+    const timer = window.setInterval(async () => {
+      if (stopped) return;
+      if (Number.isFinite(expiryMs) && Date.now() >= expiryMs) {
+        stopped = true;
+        window.clearInterval(timer);
+        return;
+      }
+      try {
+        const freshVaults = await api.listVaultLogins(accessToken);
+        if (stopped) return;
+        const match = freshVaults.find((v) => v.platform_slug === targetPlatform);
+        const baseline = extBaselineVerifiedRef.current;
+        const imported =
+          match &&
+          match.status === "active" &&
+          match.connection_state !== "expired" &&
+          match.connection_state !== "corrupt_ciphertext" &&
+          (baseline === null || (match.last_verified_at && match.last_verified_at !== baseline));
+        if (imported) {
+          stopped = true;
+          window.clearInterval(timer);
+          setExtCode(null);
+          setCopiedCode(false);
+          setConsentAccepted(false);
+          await onUpdated();
+        }
+      } catch {
+        // Ignore transient poll errors while awaiting external extension POST
+      }
+    }, 2000);
+
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [accessToken, extCode, isOpen, onUpdated, platform]);
+
   if (!isOpen) return null;
 
   const vaultMap = new Map(vaultStatuses.map((v) => [v.platform_slug, v]));
@@ -173,6 +218,7 @@ export const SecureVaultModal: React.FC<SecureVaultModalProps> = ({
     setError(null);
     setCopiedCode(false);
     try {
+      extBaselineVerifiedRef.current = selectedVault?.last_verified_at ?? null;
       const issued = await api.createExtensionConnectCode(
         accessToken,
         platform,

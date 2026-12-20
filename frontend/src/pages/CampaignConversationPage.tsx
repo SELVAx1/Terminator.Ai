@@ -94,6 +94,19 @@ export const CampaignConversationPage: React.FC<CampaignConversationPageProps> =
     });
   }, []);
 
+  const refreshVaultState = useCallback(async () => {
+    try {
+      const [vaults, sessions] = await Promise.all([
+        api.listVaultLogins(token),
+        api.listSessions(token),
+      ]);
+      setVaultStatuses(vaults);
+      setSessionStatuses(sessions);
+    } catch {
+      // Backend may be starting up
+    }
+  }, [token]);
+
   const refreshSidebar = useCallback(async () => {
     try {
       const [list, vaults, sessions] = await Promise.all([
@@ -130,14 +143,23 @@ export const CampaignConversationPage: React.FC<CampaignConversationPageProps> =
       .catch(() => {});
 
     const unsubscribe = api.subscribeCampaignEvents(token, activeCampaignId, (msg) => {
-      if (!cancelled) mergeMessages([msg]);
+      if (!cancelled) {
+        mergeMessages([msg]);
+        if (
+          msg.message_type === "progress_update" &&
+          msg.payload?.stage === "vault" &&
+          msg.payload?.status === "completed"
+        ) {
+          void refreshVaultState();
+        }
+      }
     });
 
     return () => {
       cancelled = true;
       unsubscribe();
     };
-  }, [token, activeCampaignId, mergeMessages]);
+  }, [token, activeCampaignId, mergeMessages, refreshVaultState]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });

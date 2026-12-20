@@ -1476,6 +1476,7 @@ async def test_persistent_profile_vault_row_passes_gate_and_reaches_agent(monkey
 
     # Ensure connector authentication also succeeds despite stale browser_sessions row
     fake_page.logged_in = True
+    fake_page.authenticated_handle = "alex_privacy"
     fake_page.context_cookies = [
         {
             "name": "sessionid",

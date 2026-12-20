@@ -180,7 +180,9 @@ def test_canonicalize_handle_per_platform():
 
 
 @pytest.mark.asyncio
-async def test_mixed_feed_only_confirms_exact_author_handle_match(tmp_path: Path):
+async def test_mixed_feed_only_confirms_exact_author_handle_match(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
     mixed_items = [
         DiscoveredItem(
             external_item_id="own-1",
@@ -216,15 +218,17 @@ async def test_mixed_feed_only_confirms_exact_author_handle_match(tmp_path: Path
     assert platform is not None
     vault_statuses = repo.list_vault_statuses(user_id)
 
-    discovered = await connector.discover_content(user_id=user_id, max_items=10)
-    assert len(discovered) == 3
-    for item in discovered:
-        assert "authenticated_session_owner" not in item.metadata
-
-    by_id = {i.external_item_id: i for i in discovered}
+    with caplog.at_level(logging.WARNING):
+        discovered = await connector.discover_content(user_id=user_id, max_items=10)
+    # Item 3: discovery scopes strictly to the authenticated handle and discards non-matching items.
+    assert [i.external_item_id for i in discovered] == ["own-1"]
+    assert discovered[0].metadata["owner_handle"] == "my_handle"
+    assert "authenticated_session_owner" not in discovered[0].metadata
+    assert "stranger_acct" in caplog.text
+    assert "unknown" in caplog.text
 
     cls_own, score_own, sig_own = match_user_identity(
-        item=by_id["own-1"],
+        item=discovered[0],
         identity_profiles=[],
         vault_accounts=vault_statuses,
         platform_id=platform.id,
@@ -234,8 +238,26 @@ async def test_mixed_feed_only_confirms_exact_author_handle_match(tmp_path: Path
     assert score_own == 0.98
     assert "authenticated_handle_match" in sig_own
 
+    # Direct classification-layer defense-in-depth check still scores mismatch vs missing distinctly.
+    stranger_tagged = mixed_items[1].model_copy(
+        update={
+            "metadata": {
+                "from_authenticated_feed": True,
+                "authenticated_session_handle": "my_handle",
+            }
+        }
+    )
+    unknown_tagged = mixed_items[2].model_copy(
+        update={
+            "metadata": {
+                "from_authenticated_feed": True,
+                "authenticated_session_handle": "my_handle",
+            }
+        }
+    )
+
     cls_str, score_str, sig_str = match_user_identity(
-        item=by_id["stranger-1"],
+        item=stranger_tagged,
         identity_profiles=[],
         vault_accounts=vault_statuses,
         platform_id=platform.id,
@@ -246,7 +268,7 @@ async def test_mixed_feed_only_confirms_exact_author_handle_match(tmp_path: Path
     assert "author_handle_mismatch" in sig_str
 
     cls_unk, score_unk, sig_unk = match_user_identity(
-        item=by_id["unknown-1"],
+        item=unknown_tagged,
         identity_profiles=[],
         vault_accounts=vault_statuses,
         platform_id=platform.id,
@@ -292,12 +314,20 @@ async def test_unreadable_authenticated_handle_routes_all_to_review_and_logs(
     assert platform is not None
     vault_statuses = repo.list_vault_statuses(user_id)
 
-    with caplog.at_level(logging.WARNING):
-        discovered = await connector.discover_content(user_id=user_id, max_items=10)
+    from backend.integrations.social_media.browser.connector import BrowserChallengeError
 
+    with caplog.at_level(logging.WARNING), pytest.raises(BrowserChallengeError) as exc_info:
+        await connector.discover_content(user_id=user_id, max_items=10)
+
+    assert "handle" in str(exc_info.value).lower()
     assert "facebook" in caplog.text.lower()
+
+    # Defense-in-depth: classification layer still routes items with missing session handle to review.
+    unscoped_item = items[0].model_copy(
+        update={"metadata": {"from_authenticated_feed": True, "authenticated_session_handle": None}}
+    )
     cls, score, signals = match_user_identity(
-        item=discovered[0],
+        item=unscoped_item,
         identity_profiles=[],
         vault_accounts=vault_statuses,
         platform_id=platform.id,

@@ -60,7 +60,8 @@ export const api = {
     request<void>(`/profiles/${id}`, token, { method: "DELETE" }),
 
   // Session Vault & Guided Browser Connect (Zero Passwords, Zero DevTools)
-  listVaultLogins: (token: string) => request<VaultAccountStatus[]>("/accounts/vault", token),
+  listVaultLogins: (token: string) =>
+    request<VaultAccountStatus[]>("/accounts/vault", token, { cache: "no-store" }),
   startConnectSession: (
     token: string,
     platform: PlatformSlug,
@@ -123,7 +124,8 @@ export const api = {
       token,
       { method: "DELETE" }
     ),
-  listSessions: (token: string) => request<BrowserSessionStatus[]>("/sessions", token),
+  listSessions: (token: string) =>
+    request<BrowserSessionStatus[]>("/sessions", token, { cache: "no-store" }),
   resolveChallenge: (
     token: string,
     platform: PlatformSlug,

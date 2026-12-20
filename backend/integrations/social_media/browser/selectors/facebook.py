@@ -31,4 +31,5 @@ FACEBOOK_SELECTORS = PlatformSelectorConfig(
     confirm_delete_button='[aria-label="Move"]',
     deletion_confirmed_indicator='text="Moved to trash"',
     authenticated_handle_selector='a[aria-label="Profile"], [aria-label="Your profile"]',
+    profile_url_template="https://www.facebook.com/{handle}",
 )

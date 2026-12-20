@@ -476,6 +476,42 @@ class PlaywrightBrowserPage:
         except _BROWSER_SAFE_ERRORS:
             return None
 
+    async def lookup_handle_by_user_id(self, platform: str, user_id_value: str) -> str | None:
+        """Resolve the authenticated account username via the platform's own user-info endpoint."""
+        clean_id = str(user_id_value or "").strip()
+        if not clean_id:
+            return None
+        if platform != "instagram" or not clean_id.isdigit():
+            return None
+
+        async def _do() -> str | None:
+            if self._context is None or not hasattr(self._context, "request"):
+                return None
+            resp = await self._context.request.get(
+                f"https://www.instagram.com/api/v1/users/{clean_id}/info/",
+                headers={"X-IG-App-ID": "936619743392459"},
+                timeout=10_000,
+            )
+            if getattr(resp, "status", None) != 200:
+                return None
+            data = await resp.json()
+            if not isinstance(data, dict):
+                return None
+            user = data.get("user")
+            if isinstance(user, dict) and user.get("username"):
+                return str(user["username"]).strip()
+            return None
+
+        try:
+            return await self._on_pw_loop(_do())
+        except (*_BROWSER_SAFE_ERRORS, TypeError) as exc:
+            logger.debug(
+                "lookup_handle_by_user_id failed platform=%s error=%s",
+                platform,
+                type(exc).__name__,
+            )
+            return None
+
     async def get_authenticated_handle(self, selector: str = "") -> str | None:
         """Read the logged-in account handle or profile URL from the authenticated page DOM."""
         if not selector:
@@ -516,6 +552,24 @@ class PlaywrightBrowserPage:
             const nodes = Array.from(
                 document.querySelectorAll('article, [role="article"], shreddit-post')
             ).slice(0, limit);
+            if (nodes.length === 0) {
+                const pathParts = (window.location.pathname || '').split('/').filter(Boolean);
+                const reserved = new Set(['home', 'explore', 'reels', 'accounts', 'direct', 'login', 'p', 'reel', 'stories', 'r', 'i']);
+                const profileHandle = (pathParts.length === 1 && !reserved.has(pathParts[0].toLowerCase())) ? pathParts[0] : null;
+                if (profileHandle) {
+                    const gridLinks = Array.from(document.querySelectorAll('main a[href*="/p/"], main a[href*="/reel/"]')).slice(0, limit);
+                    return gridLinks.map((a) => {
+                        const rawHref = a.getAttribute('href') || '';
+                        const absUrl = rawHref.startsWith('http') ? rawHref : origin + rawHref;
+                        const hasUserPrefix = /^\\/(?:[A-Za-z0-9._-]+)\\/(?:p|reel)\\//.test(rawHref);
+                        return {
+                            source_url: absUrl,
+                            author_handle: hasUserPrefix ? null : profileHandle,
+                            text: (a.innerText || a.getAttribute('aria-label') || absUrl).trim().slice(0, 800),
+                        };
+                    });
+                }
+            }
             return nodes.map((el) => {
                 const links = Array.from(el.querySelectorAll('a[href]'))
                     .map((a) => a.getAttribute('href') || '')
@@ -681,6 +735,7 @@ class PlaywrightBrowserPage:
         *,
         username: str | None = None,
         profile_url: str | None = None,
+        max_items: int = 10,
     ) -> list[DiscoveredItem]:
         self.last_empty_reason = None
         self.last_empty_message = None
@@ -709,7 +764,7 @@ class PlaywrightBrowserPage:
                 )
                 return []
 
-        feed = await self.extract_feed_items(max_items=10)
+        feed = await self.extract_feed_items(max_items=max_items)
         if feed:
             return feed
 
