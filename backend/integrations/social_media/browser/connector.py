@@ -25,6 +25,7 @@ from backend.integrations.social_media.browser.session_manager import (
     SessionBlockedError,
     SessionBudgetExceededError,
     SessionManager,
+    SessionReconnectRequiredError,
 )
 from backend.schemas.domain import (
     LoginOutcome,
@@ -612,6 +613,53 @@ class BrowserSessionConnector(SocialConnector):
         if hasattr(page, "refresh_url"):
             await page.refresh_url()
         cur_url = str(getattr(page, "url", "") or "")
+
+        diag: dict[str, Any]
+        if hasattr(page, "collect_profile_diagnostics"):
+            diag = await page.collect_profile_diagnostics(
+                expected_profile_url=own_profile_url,
+                expected_handle=logged_in_handle,
+            )
+            cur_url = str(diag.get("final_url") or cur_url)
+        else:
+            url_contains_handle = bool(
+                logged_in_handle and logged_in_handle in cur_url.lower()
+            )
+            diag = {
+                "resolved_profile_url": own_profile_url,
+                "final_url": cur_url,
+                "url_contains_handle": url_contains_handle,
+                "ready_state": "unknown",
+                "p_all": 0,
+                "reel_all": 0,
+                "tv_all": 0,
+                "p_main": 0,
+                "reel_main": 0,
+                "tv_main": 0,
+                "article_count": 0,
+                "login_wall_marker": False,
+                "challenge_marker": False,
+            }
+            logger.info(
+                "profile_diagnostics resolved_profile_url=%s final_url=%s url_contains_handle=%s "
+                "ready_state=%s p_all=%d reel_all=%d tv_all=%d p_main=%d reel_main=%d tv_main=%d "
+                "article_count=%d login_wall=%s challenge=%s",
+                sanitize_challenge_url(own_profile_url),
+                sanitize_challenge_url(cur_url),
+                url_contains_handle,
+                "unknown",
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                False,
+                False,
+            )
+
+        # Outcome 1: final URL is not the authenticated profile -> fail closed.
         if (
             cur_url
             and cur_url != "about:blank"
@@ -629,10 +677,38 @@ class BrowserSessionConnector(SocialConnector):
                 sanitize_challenge_url(cur_url),
             )
 
+        # Outcome 2: on profile URL, but page shows a challenge or login wall -> fail with reason.
+        if diag.get("challenge_marker"):
+            raise BrowserChallengeError(
+                LoginOutcome.NEEDS_USER,
+                (
+                    f"Verification challenge detected on {self.selectors.display_name} profile "
+                    f"@{logged_in_handle}; complete verification and retry."
+                ),
+                sanitize_challenge_url(cur_url),
+            )
+        if diag.get("login_wall_marker"):
+            raise BrowserChallengeError(
+                LoginOutcome.FAILED,
+                (
+                    f"Login wall detected on {self.selectors.display_name} profile "
+                    f"@{logged_in_handle}; reconnect {self.selectors.display_name} in the Platform Session Vault."
+                ),
+                sanitize_challenge_url(cur_url),
+            )
+
         if not hasattr(page, "extract_feed_items"):
             return []
 
-        items = await page.extract_feed_items(max_items=max_items)
+        try:
+            items = await page.extract_feed_items(max_items=max_items)
+        except SessionReconnectRequiredError as exc:
+            raise BrowserChallengeError(
+                LoginOutcome.FAILED,
+                str(exc),
+                sanitize_challenge_url(cur_url),
+            ) from exc
+
         scoped: list[DiscoveredItem] = []
         for item in items:
             item_owner = canonicalize_handle(
@@ -662,6 +738,35 @@ class BrowserSessionConnector(SocialConnector):
                     }
                 )
             )
+
+        # Outcome 3: on profile URL, fully loaded, no login/challenge wall, genuinely zero items.
+        if not scoped:
+            reason = "genuinely_no_posts"
+            if int(diag.get("p_all") or 0) + int(diag.get("reel_all") or 0) + int(diag.get("tv_all") or 0) == 0:
+                message = (
+                    f"{self.selectors.display_name} profile @{logged_in_handle} loaded cleanly "
+                    f"(ready_state={diag.get('ready_state', 'unknown')}) with zero post links."
+                )
+            else:
+                reason = "all_items_filtered_out_of_scope"
+                message = (
+                    f"{self.selectors.display_name} profile @{logged_in_handle} had candidate links "
+                    "but none matched the authenticated owner handle."
+                )
+            if hasattr(page, "last_empty_reason"):
+                page.last_empty_reason = reason
+            if hasattr(page, "last_empty_message"):
+                page.last_empty_message = message
+            logger.info(
+                "discovery_empty platform=%s user_id=%s handle=%s final_url=%s reason=%s detail=%s",
+                self.slug,
+                user_id,
+                logged_in_handle,
+                sanitize_challenge_url(cur_url),
+                reason,
+                message,
+            )
+
         return scoped
 
     async def delete_content(

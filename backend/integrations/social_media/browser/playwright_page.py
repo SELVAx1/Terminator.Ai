@@ -37,7 +37,7 @@ _BROWSER_SAFE_ERRORS: tuple[type[BaseException], ...] = (
     OSError,
     *(() if _PlaywrightError == () else (_PlaywrightError,)),
 )
-_PERMALINK_RE = re.compile(r"/(?:status|p|reel|posts|comments)/([A-Za-z0-9_-]+)")
+_PERMALINK_RE = re.compile(r"/(?:status|p|reel|tv|posts|comments)/([A-Za-z0-9_-]+)")
 _COMMA_OUTSIDE_QUOTES_RE = re.compile(r',(?=(?:[^"]*"[^"]*")*[^"]*$)')
 
 
@@ -60,7 +60,7 @@ def _derive_handle(url: str) -> str | None:
         return None
     if parts[0] in ("user", "u") and len(parts) > 1:
         return parts[1].lstrip("@")
-    if parts[0] not in ("i", "explore", "home", "p", "reel"):
+    if parts[0] not in ("i", "explore", "home", "p", "reel", "tv"):
         return parts[0].lstrip("@")
     return None
 
@@ -543,58 +543,194 @@ class PlaywrightBrowserPage:
         except _BROWSER_SAFE_ERRORS:
             return None
 
+    async def collect_profile_diagnostics(
+        self,
+        *,
+        expected_profile_url: str,
+        expected_handle: str,
+    ) -> dict[str, Any]:
+        """Collect and INFO-log DOM diagnostics on the navigated profile page before extraction."""
+        diag_script = """
+        () => {
+            const countAll = (sel) => document.querySelectorAll(sel).length;
+            const main = document.querySelector('main');
+            const countMain = (sel) => (main ? main.querySelectorAll(sel).length : 0);
+            const bodyText = String((document.body && document.body.innerText) || '').slice(0, 2000);
+            const bodyLower = bodyText.toLowerCase();
+            const hasPw = Boolean(document.querySelector('input[type="password"]'));
+            const hasChallengeMarker = Boolean(
+                document.querySelector(
+                    'iframe[title*="reCAPTCHA" i], iframe[src*="captcha" i], iframe[src*="arkose" i], '
+                    + 'input[name="verificationCode"], input[name="security_code"], '
+                    + '[data-testid="challenge_container"]'
+                )
+            ) || /confirm it'?s you|unusual login attempt|verify your identity|enter security code|confirm you'?re not a robot/.test(bodyLower);
+            const hasLoginMarker = hasPw
+                || /log in to continue|please log in to continue|sign in to view|you must log in|log in to instagram/.test(bodyLower);
+            return {
+                final_url: String(window.location.href || ''),
+                ready_state: String(document.readyState || ''),
+                p_all: countAll('a[href*="/p/"]'),
+                reel_all: countAll('a[href*="/reel/"]'),
+                tv_all: countAll('a[href*="/tv/"]'),
+                p_main: countMain('a[href*="/p/"]'),
+                reel_main: countMain('a[href*="/reel/"]'),
+                tv_main: countMain('a[href*="/tv/"]'),
+                article_count: countAll('article'),
+                login_wall_marker: hasLoginMarker,
+                challenge_marker: hasChallengeMarker,
+            };
+        }
+        """
+
+        async def _do() -> Any:
+            page = await self._ensure_page_inner()
+            return await page.evaluate(diag_script)
+
+        snap: dict[str, Any] = {}
+        try:
+            raw = await self._on_pw_loop(_do())
+            if isinstance(raw, dict):
+                snap = raw
+        except _BROWSER_SAFE_ERRORS as exc:
+            logger.warning(
+                "profile_diagnostics probe_error=%s url=%s",
+                type(exc).__name__,
+                sanitize_challenge_url(self._url),
+            )
+
+        final_url = str(snap.get("final_url") or self._url or "")
+        ready_state = str(snap.get("ready_state") or "unknown")
+        handle_lower = expected_handle.lstrip("@").strip("/").lower()
+        url_contains_handle = bool(handle_lower and handle_lower in final_url.lower())
+        p_all = int(snap.get("p_all") or 0)
+        reel_all = int(snap.get("reel_all") or 0)
+        tv_all = int(snap.get("tv_all") or 0)
+        p_main = int(snap.get("p_main") or 0)
+        reel_main = int(snap.get("reel_main") or 0)
+        tv_main = int(snap.get("tv_main") or 0)
+        article_count = int(snap.get("article_count") or 0)
+        final_url_lower = final_url.lower()
+        url_login_wall = any(
+            m in final_url_lower for m in ("/accounts/login", "/i/flow/login", "/login")
+        )
+        url_challenge = any(
+            m in final_url_lower for m in ("/challenge", "/checkpoint", "/two_factor")
+        )
+        login_wall_marker = bool(snap.get("login_wall_marker")) or url_login_wall
+        challenge_marker = bool(snap.get("challenge_marker")) or url_challenge
+
+        diag = {
+            "resolved_profile_url": expected_profile_url,
+            "final_url": final_url,
+            "url_contains_handle": url_contains_handle,
+            "ready_state": ready_state,
+            "p_all": p_all,
+            "reel_all": reel_all,
+            "tv_all": tv_all,
+            "p_main": p_main,
+            "reel_main": reel_main,
+            "tv_main": tv_main,
+            "article_count": article_count,
+            "login_wall_marker": login_wall_marker,
+            "challenge_marker": challenge_marker,
+        }
+        logger.info(
+            "profile_diagnostics resolved_profile_url=%s final_url=%s url_contains_handle=%s "
+            "ready_state=%s p_all=%d reel_all=%d tv_all=%d p_main=%d reel_main=%d tv_main=%d "
+            "article_count=%d login_wall=%s challenge=%s",
+            sanitize_challenge_url(expected_profile_url),
+            sanitize_challenge_url(final_url),
+            url_contains_handle,
+            ready_state,
+            p_all,
+            reel_all,
+            tv_all,
+            p_main,
+            reel_main,
+            tv_main,
+            article_count,
+            login_wall_marker,
+            challenge_marker,
+        )
+        return diag
+
     async def extract_feed_items(
         self, max_items: int = 50, max_scrolls: int = 10
     ) -> list[DiscoveredItem]:
         script = """
         (limit) => {
             const origin = window.location.origin;
+            const permalinkRe = /\\/(status|p|reel|tv|posts|comments)\\//;
+
+            // Strategy 1: Article-based extraction (X, Facebook, Reddit, Instagram feeds).
             const nodes = Array.from(
                 document.querySelectorAll('article, [role="article"], shreddit-post')
-            ).slice(0, limit);
-            if (nodes.length === 0) {
-                const pathParts = (window.location.pathname || '').split('/').filter(Boolean);
-                const reserved = new Set(['home', 'explore', 'reels', 'accounts', 'direct', 'login', 'p', 'reel', 'stories', 'r', 'i']);
-                const profileHandle = (pathParts.length === 1 && !reserved.has(pathParts[0].toLowerCase())) ? pathParts[0] : null;
-                if (profileHandle) {
-                    const gridLinks = Array.from(document.querySelectorAll('main a[href*="/p/"], main a[href*="/reel/"]')).slice(0, limit);
-                    return gridLinks.map((a) => {
-                        const rawHref = a.getAttribute('href') || '';
-                        const absUrl = rawHref.startsWith('http') ? rawHref : origin + rawHref;
-                        const hasUserPrefix = /^\\/(?:[A-Za-z0-9._-]+)\\/(?:p|reel)\\//.test(rawHref);
-                        return {
-                            source_url: absUrl,
-                            author_handle: hasUserPrefix ? null : profileHandle,
-                            text: (a.innerText || a.getAttribute('aria-label') || absUrl).trim().slice(0, 800),
-                        };
-                    });
-                }
-            }
-            return nodes.map((el) => {
+            );
+            const articleRows = [];
+            for (const el of nodes) {
                 const links = Array.from(el.querySelectorAll('a[href]'))
                     .map((a) => a.getAttribute('href') || '')
-                    .filter((h) => /\\/(status|p|reel|posts|comments)\\//.test(h));
-                const rawHref = links[0] || '';
-                const absUrl = rawHref.startsWith('http')
-                    ? rawHref
-                    : (rawHref ? origin + rawHref : window.location.href);
+                    .filter((h) => permalinkRe.test(h));
+                if (links.length === 0) continue;
+                const rawHref = links[0];
+                const absUrl = rawHref.startsWith('http') ? rawHref : origin + rawHref;
                 let authorHandle = el.getAttribute('author') || '';
                 if (!authorHandle) {
                     const authorLinks = Array.from(el.querySelectorAll('a[href]'))
                         .map((a) => a.getAttribute('href') || '')
                         .filter((h) => {
                             if (!h || h.startsWith('#') || h.startsWith('javascript:')) return false;
-                            if (/\\/(status|p|reel|reels|posts|comments|explore|home|i|accounts|direct|login|r)\\//.test(h)) return false;
+                            if (/\\/(status|p|reel|tv|reels|posts|comments|explore|home|i|accounts|direct|login|r)\\//.test(h)) return false;
                             return /^\\/(user\\/|u\\/)?[A-Za-z0-9._-]+\\/?$/.test(h) || /^https?:\\/\\/[^/]+\\/(user\\/|u\\/)?[A-Za-z0-9._-]+\\/?$/.test(h);
                         });
                     authorHandle = authorLinks[0] || '';
                 }
-                return {
+                const img = el.querySelector('img');
+                const imgAlt = img ? (img.getAttribute('alt') || '') : '';
+                articleRows.push({
                     source_url: absUrl,
                     author_handle: authorHandle || null,
-                    text: (el.innerText || '').trim().slice(0, 800),
-                };
-            });
+                    text: ((el.innerText || '').trim() || imgAlt || absUrl).slice(0, 800),
+                });
+                if (articleRows.length >= limit) break;
+            }
+            if (articleRows.length > 0) {
+                return articleRows;
+            }
+
+            // Strategy 2: Document-wide anchor extraction for Instagram /p/, /reel/, /tv/ grids
+            // (not restricted to <main>, since markup varies across deployments).
+            const pathParts = (window.location.pathname || '').split('/').filter(Boolean);
+            const reserved = new Set(['home', 'explore', 'reels', 'accounts', 'direct', 'login', 'p', 'reel', 'tv', 'stories', 'r', 'i']);
+            const profileHandle = (pathParts.length === 1 && !reserved.has(pathParts[0].toLowerCase())) ? pathParts[0] : null;
+            const anchorNodes = Array.from(
+                document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]')
+            );
+            const seen = new Set();
+            const anchorRows = [];
+            for (const a of anchorNodes) {
+                const rawHref = (a.getAttribute('href') || '').trim();
+                if (!rawHref) continue;
+                const absUrl = rawHref.startsWith('http') ? rawHref : origin + rawHref;
+                if (seen.has(absUrl)) continue;
+                seen.add(absUrl);
+                let pathname = rawHref;
+                try {
+                    pathname = new URL(absUrl).pathname || rawHref;
+                } catch (_e) {}
+                const hasUserPrefix = /^\\/(?:[A-Za-z0-9._-]+)\\/(?:p|reel|tv)\\//.test(pathname);
+                const img = a.querySelector('img');
+                const imgAlt = img ? (img.getAttribute('alt') || '') : '';
+                const textVal = (imgAlt || a.getAttribute('aria-label') || a.innerText || absUrl).trim().slice(0, 800);
+                anchorRows.push({
+                    source_url: absUrl,
+                    author_handle: hasUserPrefix ? null : profileHandle,
+                    text: textVal,
+                });
+                if (anchorRows.length >= limit) break;
+            }
+            return anchorRows;
         }
         """
         scroll_script = "() => { window.scrollTo(0, document.body ? document.body.scrollHeight : 0); return window.scrollY || 0; }"
@@ -612,6 +748,8 @@ class PlaywrightBrowserPage:
                 raw_rows = await page.evaluate(script, max_items)
                 added = 0
                 for row in raw_rows or []:
+                    if not isinstance(row, dict):
+                        continue
                     src = str(row.get("source_url") or "").strip()
                     if not src or src in seen_urls:
                         continue
@@ -641,7 +779,7 @@ class PlaywrightBrowserPage:
                 if step + 1 < cap:
                     await page.evaluate(scroll_script)
                     if hasattr(page, "wait_for_timeout"):
-                        await page.wait_for_timeout(400)
+                        await page.wait_for_timeout(600)
             return results[:max_items], screens_read
 
         try:
