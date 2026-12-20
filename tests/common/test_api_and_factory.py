@@ -123,6 +123,31 @@ def test_platforms_priority_and_tenant_isolation(monkeypatch):
     )
     assert no_consent.status_code == 400
 
+    from backend.api.deps import _get_in_memory_repo, get_session_manager
+    from backend.integrations.social_media.browser.selectors import TWITTER_SELECTORS
+    from backend.integrations.social_media.browser.session_manager import SessionManager
+
+    class _HealthProbeFakePage:
+        url = TWITTER_SELECTORS.home_url
+
+        async def hydrate_session(self, _cookies, _origins) -> None:
+            return None
+
+        async def goto(self, url: str) -> None:
+            self.url = url
+
+        async def has_selector(self, selector: str) -> bool:
+            return selector == TWITTER_SELECTORS.authenticated_indicator
+
+        async def close(self) -> None:
+            return None
+
+    probe_mgr = SessionManager(
+        repo=_get_in_memory_repo(),
+        page_factory=lambda _d: _HealthProbeFakePage(),
+    )
+    app.dependency_overrides[get_session_manager] = lambda: probe_mgr
+
     add_vault = client.post(
         "/api/v1/accounts/vault/twitter/import-session",
         headers=headers_a,
