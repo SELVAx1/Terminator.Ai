@@ -854,10 +854,17 @@ class SessionManager:
     def mark_clean_run_completed(self, user_id: UUID, platform: PlatformSlug) -> BrowserSessionRead:
         """Reset consecutive_blocks only after a completed post-cooldown run with zero blocks."""
         sess = self._repo.get_browser_session(user_id, platform)
+        vault_row = self._repo.get_vault_status(user_id, platform)
+        if vault_row is not None and vault_row.profile_path:
+            dir_ref = vault_row.profile_path
+        elif sess is not None and sess.profile_dir_name:
+            dir_ref = sess.profile_dir_name
+        else:
+            dir_ref = self.profile_dir_name(user_id, platform)
         return self._repo.upsert_browser_session(
             user_id=user_id,
             platform_slug=platform,
-            profile_dir_name=self.profile_dir_name(user_id, platform),
+            profile_dir_name=dir_ref,
             session_status="active",
             expires_at=sess.expires_at if sess else datetime.now(UTC) + self._session_ttl,
             challenge_reason=None,

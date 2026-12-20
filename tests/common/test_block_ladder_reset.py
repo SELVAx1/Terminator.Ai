@@ -193,3 +193,19 @@ async def test_pipeline_clean_run_after_7d_block_resets_consecutive_blocks(tmp_p
     next_block = mgr.mark_blocked(user_id, platform, reason="new_block", now=now)
     assert next_block.consecutive_blocks == 1
     assert next_block.cooldown_until == now + timedelta(hours=24)
+
+
+def test_mark_clean_run_completed_preserves_persistent_profile_path(tmp_path: Path):
+    repo = InMemoryRepository()
+    mgr = SessionManager(repo=repo, profile_root=tmp_path)
+    user_id = uuid4()
+    platform = PlatformSlug.INSTAGRAM
+    pdir = mgr.persistent_profile_path(user_id, platform, create=True)
+
+    mgr.mark_active(user_id, platform, profile_dir_name=str(pdir))
+    mgr.mark_clean_run_completed(user_id, platform)
+
+    sess = repo.get_browser_session(user_id, platform)
+    assert sess is not None
+    assert sess.profile_dir_name == str(pdir)
+    assert sess.profile_dir_name != mgr.profile_dir_name(user_id, platform)
