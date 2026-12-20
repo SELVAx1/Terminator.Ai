@@ -3,6 +3,7 @@
 import tempfile
 from functools import lru_cache
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from fastapi import Depends
 
@@ -77,9 +78,15 @@ def _display_hint_available() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
-@lru_cache
-def _cached_session_manager(
-    mode: str,
+_MEMORY_SESSION_MANAGERS: WeakKeyDictionary[
+    TerminatorRepository, dict[tuple[object, ...], SessionManager]
+] = WeakKeyDictionary()
+_SHARED_SESSION_MANAGERS: dict[tuple[object, ...], SessionManager] = {}
+
+
+def _build_session_manager(
+    *,
+    repo: TerminatorRepository,
     profile_root: str,
     ttl_hours: int,
     max_session_actions: int,
@@ -100,7 +107,7 @@ def _cached_session_manager(
     if token_encryption_key and not token_encryption_key.startswith("REPLACE_WITH"):
         encryptor = TokenEncryptor(token_encryption_key)
     return SessionManager(
-        repo=_get_in_memory_repo(),
+        repo=repo,
         profile_root=effective_root,
         session_ttl_hours=ttl_hours,
         max_actions_per_session=max_session_actions,
@@ -120,13 +127,19 @@ def _cached_session_manager(
     )
 
 
+def _clear_session_manager_caches() -> None:
+    _MEMORY_SESSION_MANAGERS.clear()
+    _SHARED_SESSION_MANAGERS.clear()
+
+
+_build_session_manager.cache_clear = _clear_session_manager_caches  # type: ignore[attr-defined]
+
+
 def get_session_manager(
     settings: Settings = Depends(get_settings),
     repo: TerminatorRepository = Depends(get_repository),
 ) -> SessionManager:
-    mode = "memory" if isinstance(repo, InMemoryRepository) else "supabase"
-    mgr = _cached_session_manager(
-        mode,
+    config_key = (
         settings.browser_profile_root,
         settings.session_ttl_hours,
         settings.max_destructive_actions_per_session,
@@ -135,8 +148,34 @@ def get_session_manager(
         settings.app_env != "test",
         settings.token_encryption_key,
     )
-    mgr._repo = repo
-    return mgr
+    if type(repo) is InMemoryRepository:
+        per_repo = _MEMORY_SESSION_MANAGERS.setdefault(repo, {})
+        if config_key not in per_repo:
+            per_repo[config_key] = _build_session_manager(
+                repo=repo,
+                profile_root=settings.browser_profile_root,
+                ttl_hours=settings.session_ttl_hours,
+                max_session_actions=settings.max_destructive_actions_per_session,
+                daily_cap=settings.daily_action_cap_per_account,
+                headless=settings.browser_headless,
+                enable_live_browser=settings.app_env != "test",
+                token_encryption_key=settings.token_encryption_key,
+            )
+        return per_repo[config_key]
+
+    shared_key = ("shared", type(repo), *config_key)
+    if shared_key not in _SHARED_SESSION_MANAGERS:
+        _SHARED_SESSION_MANAGERS[shared_key] = _build_session_manager(
+            repo=repo,
+            profile_root=settings.browser_profile_root,
+            ttl_hours=settings.session_ttl_hours,
+            max_session_actions=settings.max_destructive_actions_per_session,
+            daily_cap=settings.daily_action_cap_per_account,
+            headless=settings.browser_headless,
+            enable_live_browser=settings.app_env != "test",
+            token_encryption_key=settings.token_encryption_key,
+        )
+    return _SHARED_SESSION_MANAGERS[shared_key]
 
 
 def get_connector_registry(
