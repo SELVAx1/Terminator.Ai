@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -357,8 +359,8 @@ async def test_verify_deletion_failed_when_present_selector_found():
     assert result == "failed"
 
 
-async def test_verify_deletion_unknown_when_cannot_determine():
-    """verify_deletion returns 'unknown' when no selector matches and no markers found."""
+async def test_verify_deletion_unverified_when_cannot_determine():
+    """verify_deletion returns 'unverified' when no selector matches and no markers found."""
     page = _RecheckPage()  # neither gone nor present
     result = await verify_deletion(
         page,
@@ -369,7 +371,7 @@ async def test_verify_deletion_unknown_when_cannot_determine():
         max_retries=2,
         backoff_base=0.0,
     )
-    assert result == "unknown"
+    assert result == "unverified"
 
 
 async def test_verify_deletion_removed_via_unavailable_marker():
@@ -1259,3 +1261,530 @@ async def test_overlay_after_click_is_dismissed_on_next_iteration():
     assert "Not Now" in clicked_names, (
         "auto_dismiss_overlay should have clicked 'Not Now' after the click action"
     )
+
+
+# ---------------------------------------------------------------------------
+# Profile-redirect removal signal (Instagram) + settings wiring
+# ---------------------------------------------------------------------------
+
+class _ProfileRedirectPage:
+    """Page stub where the first goto redirects to a profile or other URL.
+
+    Simulates Instagram: navigating to a deleted post's permalink lands on /username/.
+
+    Navigation sequence:
+    - goto 1 (target_url): → ``first_visit_url``  (profile redirect)
+    - goto 2 (target_url): → ``second_visit_url`` (second chance; default = first_visit_url)
+    - goto 3+ (profile):   → ``first_visit_url``  (profile grid check)
+
+    ``has_present_on_second`` activates present-sel on goto 2.
+    ``grid_has_items``  controls whether a[href*="/p/"] or a[href*="/reel/"] resolves on goto 3+.
+    ``shortcode_in_grid`` controls whether the shortcode href check resolves on goto 3+.
+    """
+
+    def __init__(
+        self,
+        *,
+        post_url: str = "https://www.instagram.com/username/p/POST123/",
+        first_visit_url: str = "https://www.instagram.com/username/",
+        second_visit_url: str | None = None,
+        has_present_on_second: bool = False,
+        grid_has_items: bool = True,
+        shortcode_in_grid: bool = False,
+    ) -> None:
+        self.url = post_url
+        self._first_visit_url = first_visit_url
+        self._second_visit_url = (
+            second_visit_url if second_visit_url is not None else first_visit_url
+        )
+        self._has_present_on_second = has_present_on_second
+        self._grid_has_items = grid_has_items
+        self._shortcode_in_grid = shortcode_in_grid
+        self._goto_count = 0
+
+    async def goto(self, url: str) -> None:
+        self._goto_count += 1
+        if self._goto_count == 1:
+            self.url = self._first_visit_url
+        elif self._goto_count == 2:
+            self.url = self._second_visit_url
+        else:
+            # 3rd+ goto = profile grid check
+            self.url = self._first_visit_url
+
+    async def has_selector(self, selector: str) -> bool:
+        # Grid selectors are no longer routed through has_selector — only present-sel still is.
+        if selector == "present-sel":
+            return self._has_present_on_second and self._goto_count == 2
+        return False
+
+    async def evaluate(self, expression: str) -> list[str]:
+        """Return post-path anchor hrefs visible on the profile page (goto 3+)."""
+        if self._goto_count < 3:
+            return []
+        hrefs: list[str] = []
+        if self._grid_has_items:
+            hrefs.append("/username/p/OTHER_ABC/")  # a generic grid tile
+        if self._shortcode_in_grid:
+            hrefs.append("/username/p/POST123/")  # the target post's href
+        return hrefs
+
+    async def observe_dom(self, **_kwargs) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "title": "Instagram",
+            "dialog": None,
+            "elements": [],
+        }
+
+
+async def test_verify_deletion_profile_redirect_shortcode_absent_returns_removed():
+    """Profile redirect, populated grid, shortcode absent → 'removed'.
+
+    Satisfies all three evidence requirements: (1) both navigations fail to serve the post,
+    (2) the profile grid rendered at least one item, (3) the shortcode is not in the grid.
+    """
+    page = _ProfileRedirectPage(grid_has_items=True, shortcode_in_grid=False)
+    result = await verify_deletion(
+        page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+    )
+    assert result == "removed"
+
+
+async def test_verify_deletion_profile_redirect_shortcode_in_grid_returns_failed():
+    """Profile redirect but shortcode still present in profile grid → 'failed'.
+
+    Post appeared to be removed (redirect), but the grid check shows the shortcode still
+    exists on the profile; that is conclusive evidence the post was not deleted.
+    """
+    page = _ProfileRedirectPage(grid_has_items=True, shortcode_in_grid=True)
+    result = await verify_deletion(
+        page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+    )
+    assert result == "failed"
+
+
+async def test_verify_deletion_profile_redirect_empty_grid_returns_unverified():
+    """Profile redirect but grid empty or unrendered → 'unverified'.
+
+    Without a populated grid we cannot distinguish a successful deletion from a soft block
+    that blocked the entire profile; evidence is insufficient.
+    """
+    page = _ProfileRedirectPage(grid_has_items=False, shortcode_in_grid=False)
+    result = await verify_deletion(
+        page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+        grid_poll_timeout=0.0,
+        grid_poll_interval=0.0,
+    )
+    assert result == "unverified"
+
+
+async def test_verify_deletion_no_redirect_present_selector_returns_failed():
+    """Permalink serves the live post (present_selector fires) → 'failed'.
+
+    Existing checks run before profile-redirect logic; this confirms they are not disrupted.
+    """
+    page = _RecheckPage(has_present=True)
+    result = await verify_deletion(
+        page,
+        "https://example.com/p/POST1/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+    )
+    assert result == "failed"
+
+
+async def test_verify_deletion_profile_redirect_login_wall_returns_unverified():
+    """Navigation lands on a login wall → 'unverified'.
+
+    Instagram sometimes redirects to a login page (soft session expiry).  The login_wall
+    guard fires immediately, returning 'unverified' (evidence is inconclusive).
+    """
+    page = _ProfileRedirectPage(
+        post_url="https://www.instagram.com/username/p/POST123/",
+        first_visit_url=(
+            "https://www.instagram.com/accounts/login/"
+            "?next=%2Fusername%2Fp%2FPOST123%2F"
+        ),
+    )
+    result = await verify_deletion(
+        page,
+        "https://www.instagram.com/username/p/POST123/",
+        max_retries=1,
+    )
+    assert result == "unverified"
+
+
+async def test_verify_deletion_profile_redirect_second_serves_post_returns_failed():
+    """First navigation → author profile; second navigation → live post → 'failed'.
+
+    If the second navigation successfully loads the post (present_selector matches),
+    the post is still live and the result must be 'failed', not 'removed'.
+    """
+    page = _ProfileRedirectPage(
+        post_url="https://www.instagram.com/username/p/POST123/",
+        first_visit_url="https://www.instagram.com/username/",
+        second_visit_url="https://www.instagram.com/username/p/POST123/",
+        has_present_on_second=True,
+    )
+    result = await verify_deletion(
+        page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+    )
+    assert result == "failed"
+
+
+async def test_verify_deletion_three_outcome_buckets():
+    """removed / failed / unverified land in separate counters; none cross-increments.
+
+    Runs one scenario for each outcome and asserts that:
+    - confirmed_removed counts only 'removed' results
+    - unverified_count counts only 'unverified' results
+    - failed_count counts only 'failed' results
+    - unverified never increments Confirmed Removed or Failed
+    """
+    # Scenario 1 — removed: redirect, healthy grid, shortcode absent
+    removed_page = _ProfileRedirectPage(grid_has_items=True, shortcode_in_grid=False)
+    r_removed = await verify_deletion(
+        removed_page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+    )
+
+    # Scenario 2 — failed: post still present (present_selector fires)
+    failed_page = _RecheckPage(has_present=True)
+    r_failed = await verify_deletion(
+        failed_page,
+        "https://example.com/p/POST1/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+    )
+
+    # Scenario 3 — unverified: redirect, grid empty (insufficient evidence)
+    unverified_page = _ProfileRedirectPage(grid_has_items=False, shortcode_in_grid=False)
+    r_unverified = await verify_deletion(
+        unverified_page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+        grid_poll_timeout=0.0,
+        grid_poll_interval=0.0,
+    )
+
+    all_results = [r_removed, r_failed, r_unverified]
+    confirmed_removed = all_results.count("removed")
+    unverified_count = all_results.count("unverified")
+    failed_count = all_results.count("failed")
+
+    # Each state lands in exactly its own bucket.
+    assert confirmed_removed == 1, f"confirmed_removed={confirmed_removed}, expected 1"
+    assert unverified_count == 1, f"unverified_count={unverified_count}, expected 1"
+    assert failed_count == 1, f"failed_count={failed_count}, expected 1"
+
+    # Cross-increment guard: unverified must not appear in removed or failed buckets.
+    assert all_results.count("removed") + all_results.count("unverified") + all_results.count("failed") == len(all_results)
+    assert [r_unverified].count("removed") == 0, "unverified must not increment Confirmed Removed"
+    assert [r_unverified].count("failed") == 0, "unverified must not increment Failed"
+
+
+async def test_run_deletion_logs_configured_max_steps_and_wall_clock(caplog: pytest.LogCaptureFixture):
+    """max_steps and wall_clock_seconds in the DELETION_AGENT start log match settings values.
+
+    Verifies the settings-resolution path: when run_deletion() is called without
+    explicit limits it reads deletion_max_steps / deletion_max_wall_clock_seconds from
+    settings and logs those values, not the code-level defaults.
+    """
+    mock_cfg = MagicMock()
+    mock_cfg.deletion_max_steps = 15
+    mock_cfg.deletion_max_wall_clock_seconds = 300.0
+
+    state = {
+        "url": "https://example.com/p/POST1/",
+        "title": "Post",
+        "dialog": None,
+        "elements": [],
+    }
+    page = _FakePage([state])
+
+    async def model(_prompt: str) -> str:
+        return '{"action": "stop", "reason": "done"}'
+
+    with (
+        patch("agents.shared.orchestration.deletion_agent.get_settings", return_value=mock_cfg),
+        caplog.at_level(logging.INFO, logger="agents.shared.orchestration.deletion_agent"),
+    ):
+        await run_deletion(
+            page,
+            target_id="POST1",
+            target_url="https://example.com/p/POST1/",
+            model_caller=model,
+        )
+
+    start_logs = [r for r in caplog.records if "DELETION_AGENT" in r.message]
+    assert start_logs, "Expected DELETION_AGENT start log"
+    msg = start_logs[0].message
+    assert "max_steps=15" in msg, f"Expected max_steps=15 in log, got: {msg}"
+    assert "max_wall_clock_seconds=300" in msg, f"Expected max_wall_clock_seconds=300 in log, got: {msg}"
+
+
+# ---------------------------------------------------------------------------
+# Change 1 — DOM query for grid health (five-anchor variants)
+# ---------------------------------------------------------------------------
+
+class _EvaluatePage(_ProfileRedirectPage):
+    """Extends _ProfileRedirectPage to return an explicit href list from evaluate()."""
+
+    def __init__(self, *, hrefs_on_profile: list[str], **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._hrefs_on_profile = hrefs_on_profile
+
+    async def evaluate(self, expression: str) -> list[str]:
+        """Only return hrefs when on the profile page (goto 3+)."""
+        if self._goto_count < 3:
+            return []
+        return list(self._hrefs_on_profile)
+
+
+async def test_dom_query_five_anchors_shortcode_absent_returns_removed():
+    """DOM query returns 5 post anchors, all different from the shortcode → 'removed'.
+
+    Specifically tests that a populated grid with no matching shortcode returns 'removed',
+    regardless of whether those anchors have accessible names (they typically don't on Instagram).
+    """
+    hrefs = [
+        "/username/p/AAAA/",
+        "/username/p/BBBB/",
+        "/username/reel/CCCC/",
+        "/username/reel/DDDD/",
+        "/username/p/EEEE/",
+        # POST123 is intentionally absent
+    ]
+    page = _EvaluatePage(
+        post_url="https://www.instagram.com/username/p/POST123/",
+        first_visit_url="https://www.instagram.com/username/",
+        hrefs_on_profile=hrefs,
+    )
+    result = await verify_deletion(
+        page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+    )
+    assert result == "removed"
+
+
+async def test_dom_query_shortcode_present_in_hrefs_returns_failed():
+    """DOM query returns anchors that include the target shortcode → 'failed'."""
+    hrefs = [
+        "/username/p/OTHER_POST/",
+        "/username/p/POST123/",  # target shortcode present in grid
+    ]
+    page = _EvaluatePage(
+        post_url="https://www.instagram.com/username/p/POST123/",
+        first_visit_url="https://www.instagram.com/username/",
+        hrefs_on_profile=hrefs,
+    )
+    result = await verify_deletion(
+        page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+    )
+    assert result == "failed"
+
+
+async def test_dom_query_zero_anchors_returns_unverified():
+    """DOM query returns zero anchors (grid did not render) → 'unverified'."""
+    page = _EvaluatePage(
+        post_url="https://www.instagram.com/username/p/POST123/",
+        first_visit_url="https://www.instagram.com/username/",
+        hrefs_on_profile=[],  # empty grid
+    )
+    result = await verify_deletion(
+        page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+        grid_poll_timeout=0.0,
+        grid_poll_interval=0.0,
+    )
+    assert result == "unverified"
+
+
+# ---------------------------------------------------------------------------
+# Change 2 — verify_deletion emits a structured log line for every outcome
+# ---------------------------------------------------------------------------
+
+async def test_verify_deletion_logs_removed_outcome(caplog: pytest.LogCaptureFixture):
+    """verify_deletion emits one INFO log line naming outcome=removed and the branch reached."""
+    page = _ProfileRedirectPage(grid_has_items=True, shortcode_in_grid=False)
+    with caplog.at_level(logging.INFO, logger="agents.shared.orchestration.deletion_agent"):
+        result = await verify_deletion(
+            page,
+            "https://www.instagram.com/username/p/POST123/",
+            present_selectors=("present-sel",),
+            max_retries=1,
+        )
+    assert result == "removed"
+    outcome_logs = [r for r in caplog.records if "verify_deletion outcome=" in r.message]
+    assert len(outcome_logs) == 1, f"Expected exactly 1 outcome log, got {len(outcome_logs)}"
+    msg = outcome_logs[0].message
+    assert "outcome=removed" in msg
+    assert "branch=redirect_shortcode_absent" in msg
+    assert outcome_logs[0].levelname == "INFO"
+
+
+async def test_verify_deletion_logs_failed_outcome(caplog: pytest.LogCaptureFixture):
+    """verify_deletion emits one INFO log line naming outcome=failed and the branch reached."""
+    page = _RecheckPage(has_present=True)
+    with caplog.at_level(logging.INFO, logger="agents.shared.orchestration.deletion_agent"):
+        result = await verify_deletion(
+            page,
+            "https://example.com/p/POST1/",
+            present_selectors=("present-sel",),
+            max_retries=1,
+        )
+    assert result == "failed"
+    outcome_logs = [r for r in caplog.records if "verify_deletion outcome=" in r.message]
+    assert len(outcome_logs) == 1
+    msg = outcome_logs[0].message
+    assert "outcome=failed" in msg
+    assert "branch=present_selector" in msg
+    assert outcome_logs[0].levelname == "INFO"
+
+
+async def test_verify_deletion_logs_unverified_outcome_as_warning(caplog: pytest.LogCaptureFixture):
+    """verify_deletion emits one WARNING log line naming outcome=unverified."""
+    page = _ProfileRedirectPage(grid_has_items=False, shortcode_in_grid=False)
+    with caplog.at_level(logging.WARNING, logger="agents.shared.orchestration.deletion_agent"):
+        result = await verify_deletion(
+            page,
+            "https://www.instagram.com/username/p/POST123/",
+            present_selectors=("present-sel",),
+            max_retries=1,
+            grid_poll_timeout=0.0,
+            grid_poll_interval=0.0,
+        )
+    assert result == "unverified"
+    outcome_logs = [r for r in caplog.records if "verify_deletion outcome=" in r.message]
+    assert len(outcome_logs) == 1
+    msg = outcome_logs[0].message
+    assert "outcome=unverified" in msg
+    assert outcome_logs[0].levelname == "WARNING"
+
+
+async def test_verify_deletion_log_includes_anchor_count_and_shortcode_found(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Log line in the redirect path names the anchor count and whether shortcode was found."""
+    page = _ProfileRedirectPage(grid_has_items=True, shortcode_in_grid=True)
+    with caplog.at_level(logging.INFO, logger="agents.shared.orchestration.deletion_agent"):
+        result = await verify_deletion(
+            page,
+            "https://www.instagram.com/username/p/POST123/",
+            present_selectors=("present-sel",),
+            max_retries=1,
+        )
+    assert result == "failed"
+    outcome_logs = [r for r in caplog.records if "verify_deletion outcome=" in r.message]
+    assert len(outcome_logs) == 1
+    msg = outcome_logs[0].message
+    # anchor_count must be present and > 0
+    assert "anchor_count=" in msg
+    assert "anchor_count=-1" not in msg  # -1 is the "not checked" sentinel
+    assert "shortcode_found=True" in msg
+
+
+# ---------------------------------------------------------------------------
+# Grid render-wait polling (Change: _poll_post_anchor_hrefs)
+# ---------------------------------------------------------------------------
+
+
+class _GridPollPage(_EvaluatePage):
+    """Like _EvaluatePage but returns [] for the first N evaluate() calls after goto 3+.
+
+    Simulates a grid that starts empty (DOM not yet painted) and renders after a few polls.
+    ``empty_evaluate_calls`` controls how many calls return [] before the hrefs appear.
+    """
+
+    def __init__(self, *, empty_evaluate_calls: int = 0, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._empty_evaluate_calls = empty_evaluate_calls
+        self._evaluate_call_count = 0
+
+    async def evaluate(self, expression: str) -> list[str]:
+        if self._goto_count < 3:
+            return []
+        self._evaluate_call_count += 1
+        if self._evaluate_call_count <= self._empty_evaluate_calls:
+            return []
+        return list(self._hrefs_on_profile)
+
+
+async def test_grid_poll_zero_twice_then_five_returns_removed():
+    """Polling retries when the grid is initially empty; returns 'removed' once grid renders.
+
+    evaluate() returns [] on the first two calls (simulating render latency), then returns
+    5 post anchors without the target shortcode.  Polling must stop at the first non-empty
+    result and use that snapshot for the shortcode comparison.
+    """
+    hrefs = [
+        "/username/p/AAAA/",
+        "/username/p/BBBB/",
+        "/username/reel/CCCC/",
+        "/username/reel/DDDD/",
+        "/username/p/EEEE/",
+        # POST123 intentionally absent
+    ]
+    page = _GridPollPage(
+        post_url="https://www.instagram.com/username/p/POST123/",
+        first_visit_url="https://www.instagram.com/username/",
+        hrefs_on_profile=hrefs,
+        empty_evaluate_calls=2,
+    )
+    result = await verify_deletion(
+        page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+        grid_poll_timeout=100.0,
+        grid_poll_interval=0.0,  # no real sleep — fast in tests
+    )
+    assert result == "removed"
+    # Polling called evaluate exactly 3 times: 2 empty + 1 populated.
+    assert page._evaluate_call_count == 3
+
+
+async def test_grid_poll_always_empty_returns_unverified():
+    """Polling timeout returns 'unverified' when the grid never renders.
+
+    evaluate() always returns [] — the polling loop exhausts the timeout and returns
+    'unverified' with branch=redirect_grid_empty.
+    """
+    page = _GridPollPage(
+        post_url="https://www.instagram.com/username/p/POST123/",
+        first_visit_url="https://www.instagram.com/username/",
+        hrefs_on_profile=[],
+        empty_evaluate_calls=999,  # always empty within the timeout
+    )
+    result = await verify_deletion(
+        page,
+        "https://www.instagram.com/username/p/POST123/",
+        present_selectors=("present-sel",),
+        max_retries=1,
+        grid_poll_timeout=0.0,   # expire immediately after first empty result
+        grid_poll_interval=0.0,
+    )
+    assert result == "unverified"

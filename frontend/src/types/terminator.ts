@@ -1,5 +1,23 @@
 export type AgentFramework = "google_adk" | "azure_foundry";
 
+/** Counts returned by the campaign report endpoint. */
+export interface CampaignCounts {
+  total_footprints?: number;
+  confirmed_matches?: number;
+  possible_matches?: number;
+  deletion_requests?: number;
+  confirmed_removed?: number;
+  confirmed_removals?: number;
+  verified_removed?: number;
+  unverified?: number;
+  publicly_inaccessible?: number;
+  inconclusive?: number;
+  failed_skipped?: number;
+  blocked_platforms?: number;
+  needs_user_action?: number;
+  [key: string]: number | undefined;
+}
+
 export type PlatformSlug = "twitter" | "instagram" | "facebook" | "reddit";
 
 export type LifecycleStatus =

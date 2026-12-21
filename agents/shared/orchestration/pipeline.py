@@ -386,6 +386,7 @@ class SharedAgentToolSet:
                 1 for f in fps if f.removal_strategy == RemovalStrategy.GUIDED_USER_ACTION
             ),
             confirmed_removals=confirmed_removals,
+            unverified=inconclusive,
             publicly_inaccessible=pub_inacc,
             inconclusive=inconclusive,
             still_publicly_available=still_pub,

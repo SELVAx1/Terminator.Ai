@@ -39,8 +39,28 @@ def build_campaign_report(
         for v in latest_by_footprint.values()
         if v.outcome == VerificationOutcome.CONFIRMED_REMOVED
     )
-    failed_requests = [r for r in requests if r.status == LifecycleStatus.FAILED]
+
+    # deletion_unverified is an inconclusive outcome, not a failure — keep it out of failed_skipped.
+    _UNVERIFIED_CODES = frozenset({"deletion_unverified"})
+    # True failures: FAILED status with an error that is not an unverified outcome.
+    failed_requests = [
+        r for r in requests
+        if r.status == LifecycleStatus.FAILED
+        and (r.last_error_code or "") not in _UNVERIFIED_CODES
+    ]
     failed_skipped = len(failed_requests)
+
+    # Unverified: verification-stage INCONCLUSIVE results, plus deletion requests flagged as
+    # unverified that have no verification result of their own (pipeline never reached stage 5).
+    _verified_footprint_ids = {v.footprint_id for v in latest_by_footprint.values()}
+    unverified_count = sum(
+        1 for v in latest_by_footprint.values()
+        if v.outcome == VerificationOutcome.INCONCLUSIVE
+    ) + sum(
+        1 for r in requests
+        if (r.last_error_code or "") in _UNVERIFIED_CODES
+        and r.footprint_id not in _verified_footprint_ids
+    )
 
     # Collect active blocked platform accounts affecting this campaign
     target_set = set(campaign.target_platforms or [])
@@ -155,6 +175,7 @@ def build_campaign_report(
             "deletion_requests": len(requests),
             "confirmed_removed": confirmed_removed,
             "confirmed_removals": confirmed_removed,
+            "unverified": unverified_count,
             "failed_skipped": failed_skipped,
             "blocked_platforms": len(blocked_accounts),
             "verified_removed": confirmed_removed,

@@ -29,18 +29,25 @@ cd frontend && npm run dev
 
 ### Tests and linting
 
+**Always run tests via `test.ps1`**, not bare `python -m pytest` or `pytest`. The `python`
+command on PATH resolves to the system Python, which does not have Playwright installed.
+That silently converts every Playwright-dependent test into a `ModuleNotFoundError` and
+produces a plausible-looking set of "pre-existing" failures that can hide real regressions.
+`test.ps1` always uses `.venv\Scripts\python.exe` and exits with a clear error if the venv
+does not exist.
+
 ```powershell
 # Lint
 .\.venv\Scripts\ruff.exe check backend agents tests
 
 # All tests (canary skipped by default)
-.\.venv\Scripts\python.exe -m pytest -q
+.\test.ps1 -q
 
 # Single test file
-.\.venv\Scripts\python.exe -m pytest tests/common/test_conversation_flow.py -v
+.\test.ps1 tests/common/test_conversation_flow.py -v
 
 # Single test by name
-.\.venv\Scripts\python.exe -m pytest -k "test_name" -v
+.\test.ps1 -k "test_name" -v
 
 # Frontend type check + build
 cd frontend && npm run build

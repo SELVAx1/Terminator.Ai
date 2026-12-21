@@ -591,7 +591,7 @@ async def test_page_closed_after_step_limit():
         source_url="https://x.com/alex/status/tw-scroll",
     )
     assert result.success is False
-    assert result.error_code == "deletion_unknown"
+    assert result.error_code == "deletion_unverified"
     assert page.close_count == 1
 
 
@@ -677,7 +677,7 @@ async def test_page_closed_after_unknown_verification():
         source_url="https://x.com/alex/status/tw-unk",
     )
     assert result.success is False
-    assert result.error_code == "deletion_unknown"
+    assert result.error_code == "deletion_unverified"
     assert page.close_count == 1
 
 

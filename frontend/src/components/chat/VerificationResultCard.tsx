@@ -26,6 +26,7 @@ export const VerificationResultCard: React.FC<VerificationResultCardProps> = ({
   const fw = payload.framework_execution as Record<string, unknown> | undefined;
 
   const confirmedRemoved = counts.confirmed_removed ?? counts.verified_removed ?? 0;
+  const unverifiedCount = counts.unverified ?? 0;
   const failedSkipped = counts.failed_skipped ?? 0;
   const blockedPlatforms = counts.blocked_platforms ?? blockedAccounts.length;
   const explicitMode = String(payload.execution_mode ?? "");
@@ -60,26 +61,30 @@ export const VerificationResultCard: React.FC<VerificationResultCardProps> = ({
         </div>
       </div>
 
-      <div className="mt-3 grid grid-cols-4 gap-2 text-center">
+      <div className="mt-3 grid grid-cols-5 gap-1.5 text-center">
         <div className="rounded-lg border border-slate-800 bg-slate-950 p-2">
-          <div className="text-lg font-bold text-emerald-400">{confirmedRemoved}</div>
-          <div className="text-[11px] text-slate-400">
+          <div className="text-base font-bold text-emerald-400">{confirmedRemoved}</div>
+          <div className="text-[10px] leading-tight text-slate-400">
             {isSimulated ? "Simulated Removals" : "Confirmed Removed"}
           </div>
         </div>
         <div className="rounded-lg border border-slate-800 bg-slate-950 p-2">
-          <div className="text-lg font-bold text-amber-400">
+          <div className="text-base font-bold text-amber-400">
             {counts.publicly_inaccessible ?? 0}
           </div>
-          <div className="text-[11px] text-slate-400">Publicly Inaccessible</div>
+          <div className="text-[10px] leading-tight text-slate-400">Publicly Inaccessible</div>
+        </div>
+        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2" data-testid="box-unverified">
+          <div className="text-base font-bold text-slate-300">{unverifiedCount}</div>
+          <div className="text-[10px] leading-tight text-slate-400">Unverified</div>
+        </div>
+        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2" data-testid="box-failed">
+          <div className="text-base font-bold text-rose-400">{failedSkipped}</div>
+          <div className="text-[10px] leading-tight text-slate-400">Failed / Skipped</div>
         </div>
         <div className="rounded-lg border border-slate-800 bg-slate-950 p-2">
-          <div className="text-lg font-bold text-rose-400">{failedSkipped}</div>
-          <div className="text-[11px] text-slate-400">Failed / Skipped</div>
-        </div>
-        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2">
-          <div className="text-lg font-bold text-orange-300">{blockedPlatforms}</div>
-          <div className="text-[11px] text-slate-400">Blocked Platforms</div>
+          <div className="text-base font-bold text-orange-300">{blockedPlatforms}</div>
+          <div className="text-[10px] leading-tight text-slate-400">Blocked Platforms</div>
         </div>
       </div>
 

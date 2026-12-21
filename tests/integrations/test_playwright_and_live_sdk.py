@@ -759,7 +759,7 @@ async def test_lock_file_cleared_after_failed_deletion():
             source_url="https://x.com/alex_pw/status/888001",
         )
         assert result.success is False
-        assert result.error_code == "deletion_unknown"
+        assert result.error_code == "deletion_unverified"
 
         # Lock file must be gone — otherwise TemporaryDirectory cleanup raises PermissionError on Windows.
         profile_dir = mgr.profile_path(user_id, PlatformSlug.TWITTER)

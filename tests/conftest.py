@@ -1,8 +1,39 @@
 """Pytest configuration isolating the test suite from any developer .env file."""
 
+import importlib
+import sys
+
 import pytest
 
 from backend.config import Settings, get_settings
+
+_REQUIRED_PACKAGES = ["playwright"]
+
+
+def pytest_configure(config: pytest.Config) -> None:  # noqa: ARG001
+    """Fail fast with one clear message if a required package is missing.
+
+    Running pytest with the system Python instead of the venv turns every
+    Playwright-dependent test into a ModuleNotFoundError, which looks like eight
+    pre-existing failures and can mask real regressions.  Catching it here stops
+    the session immediately with an actionable message.
+    """
+    missing = [pkg for pkg in _REQUIRED_PACKAGES if importlib.util.find_spec(pkg) is None]
+    if missing:
+        interpreter = sys.executable
+        pytest.exit(
+            reason=(
+                f"\n\nERROR: required package(s) not found in this interpreter: {missing}\n"
+                f"Interpreter: {interpreter}\n\n"
+                "You are likely running pytest with the system Python instead of the project venv.\n"
+                "Run tests via the project entry point:\n\n"
+                "  .\\test.ps1 -q\n\n"
+                "Or activate the venv first:\n"
+                "  .venv\\Scripts\\Activate.ps1\n"
+                "  python -m pytest -q\n"
+            ),
+            returncode=4,
+        )
 
 _TEST_ENV_DEFAULTS = {
     "APP_ENV": "test",

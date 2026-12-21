@@ -27,6 +27,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from agents.shared.orchestration.llm_adapter import run_live_advisory
 from agents.shared.orchestration.navigation_agent import (
@@ -52,6 +53,10 @@ MAX_INVALID_ACTION_RETRIES = 3
 
 _DESTRUCTIVE_NAME_RE = re.compile(r"\b(?:delete|remove|discard|confirm)\b", re.IGNORECASE)
 _PERMALINK_RE = re.compile(r"/(?:status|p|reel|tv|posts|comments)/([A-Za-z0-9_-]+)")
+# Matches /username/p/…, /username/reel/…, etc. — group 1 is the account username.
+_PROFILE_POST_PATH_RE = re.compile(
+    r"^/([^/]+)/(?:p|reel|tv|posts|status|comments)/", re.IGNORECASE
+)
 
 DeletionStatus = Literal[
     "committed",
@@ -556,6 +561,23 @@ async def run_deletion(
     )
 
 
+def _is_profile_redirect(final_url: str, target_url: str) -> bool:
+    """Return True when navigation from a post permalink landed on the author profile.
+
+    Instagram redirects deleted posts to /username/ instead of showing a tombstone.
+    Returns False for any URL that is not a simple post-under-profile path, or when
+    the final URL contains a post subpath (the post still exists).
+    """
+    target_path = urlparse(target_url).path
+    m = _PROFILE_POST_PATH_RE.match(target_path)
+    if not m:
+        return False
+    username = m.group(1)
+    # Profile path is /username or /username/ — no post subpath.
+    final_path = urlparse(final_url).path.rstrip("/")
+    return final_path.lower() == f"/{username}".lower()
+
+
 async def _check_selector(page: Any, selector: str) -> bool:
     """Try has_selector first, fall back to wait_for_selector for compatibility."""
     if hasattr(page, "has_selector"):
@@ -563,6 +585,71 @@ async def _check_selector(page: Any, selector: str) -> bool:
     if hasattr(page, "wait_for_selector"):
         return bool(await page.wait_for_selector(selector))
     return False
+
+
+async def _query_post_anchor_hrefs(page: Any) -> list[str]:
+    """Direct DOM query for all post-path anchor hrefs; bypasses observation element filtering.
+
+    Playwright's observe() filters elements by accessible name — image anchors with no text,
+    no aria-label and no title are silently dropped.  Instagram grid tiles are exactly that,
+    so the old _check_selector grid-health path always returned False even on a rendered grid.
+    This function queries the DOM directly so unnamed anchors are counted correctly.
+    """
+    if hasattr(page, "evaluate"):
+        try:
+            result = await page.evaluate(
+                "Array.from(document.querySelectorAll('a[href*=\"/p/\"],a[href*=\"/reel/\"]'))"
+                ".map(a => a.getAttribute('href') || '').filter(h => h.length > 0)"
+            )
+            return [str(h) for h in (result or [])]
+        except Exception:  # noqa: BLE001
+            return []
+    return []
+
+
+async def _poll_post_anchor_hrefs(
+    page: Any,
+    *,
+    poll_interval: float = 0.5,
+    timeout: float = 15.0,
+) -> list[str]:
+    """Poll DOM for post-path anchor hrefs until at least one is found or timeout expires.
+
+    The DOM query runs immediately; if it returns nothing it retries every ``poll_interval``
+    seconds for up to ``timeout`` seconds total, waiting for the grid to paint.  Returns the
+    first non-empty snapshot so the health signal and shortcode check come from the same DOM
+    state.  Returns [] if the grid never rendered within the timeout.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        hrefs = await _query_post_anchor_hrefs(page)
+        if hrefs:
+            return hrefs
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return []
+        await asyncio.sleep(min(poll_interval, remaining))
+
+
+async def _query_grid_diagnostics(page: Any) -> dict[str, Any]:
+    """Collect DOM diagnostics when the grid anchor poll timed out with zero results."""
+    if not hasattr(page, "evaluate"):
+        return {}
+    diag: dict[str, Any] = {}
+    try:
+        diag["total_anchors"] = await page.evaluate("document.querySelectorAll('a').length")
+        diag["p_anchors"] = await page.evaluate(
+            "document.querySelectorAll('a[href*=\"/p/\"]').length"
+        )
+        diag["reel_anchors"] = await page.evaluate(
+            "document.querySelectorAll('a[href*=\"/reel/\"]').length"
+        )
+        diag["body_text_300"] = await page.evaluate(
+            "(document.body && document.body.innerText || '').slice(0, 300)"
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return diag
 
 
 async def verify_deletion(
@@ -575,19 +662,51 @@ async def verify_deletion(
     diagnostic_selectors: dict[str, str] | None = None,
     max_retries: int = 3,
     backoff_base: float = 2.0,
+    grid_poll_timeout: float = 15.0,
+    grid_poll_interval: float = 0.5,
 ) -> str:
     """Read-only post-commit recheck: navigate fresh and determine post-removal state.
 
-    Returns one of ``"removed"`` | ``"failed"`` | ``"unknown"``.
+    Returns one of ``"removed"`` | ``"failed"`` | ``"unverified"``.
 
-    Checks (in order):
-    - Any ``gone_selectors`` present → "removed" (post deleted, platform shows tombstone).
+    Checks (in order, first match wins):
+    - Login wall or challenge → "unverified" (session health unknown; never "failed").
+    - Any ``gone_selectors`` present → "removed" (platform shows tombstone).
     - Any ``present_selectors`` present → "failed" (post still visible).
     - Any ``unavailable_markers`` substring in page text → "removed".
+    - Profile-redirect signal (e.g. Instagram): target permalink lands on /username/.
+      1. Second navigation to target — if present_selector fires → "failed".
+      2. Navigate to profile; poll DOM for post anchors every ``grid_poll_interval`` seconds
+         for up to ``grid_poll_timeout`` seconds: must have ≥1 (session healthy) and the post
+         shortcode must be absent. If both hold → "removed". Shortcode present → "failed".
+         Zero anchors after timeout → "unverified" with DOM diagnostics logged.
     - Retries with exponential backoff on inconclusive results.
-    - Timeout or login wall → "unknown" (never "failed").
-    - On "unknown", emits a WARNING with diagnostics so selectors can be corrected.
+    - Exhausted retries → "unverified"; emits a WARNING with diagnostics.
+
+    Every return emits one structured log line (INFO for removed/failed, WARNING for unverified)
+    naming the outcome, the branch reached, the URL after each navigation, the anchor count,
+    and whether the target shortcode was found.
     """
+    _ev: dict[str, Any] = {
+        "url1": "",
+        "url2": "",
+        "anchor_count": -1,
+        "shortcode_found": False,
+    }
+
+    def _ret(outcome: str, branch: str) -> str:
+        lvl = logger.warning if outcome == "unverified" else logger.info
+        lvl(
+            "verify_deletion outcome=%s branch=%s url1=%s url2=%s anchor_count=%d shortcode_found=%s",
+            outcome,
+            branch,
+            _ev["url1"],
+            _ev["url2"],
+            _ev["anchor_count"],
+            _ev["shortcode_found"],
+        )
+        return outcome
+
     last_obs: Any = None
     for attempt in range(max(1, max_retries)):
         try:
@@ -595,22 +714,74 @@ async def verify_deletion(
                 await page.goto(target_url)
             obs = await observe(page)
             last_obs = obs
+            _ev["url1"] = sanitize_challenge_url(obs.url or "")
 
             if obs.login_wall or obs.challenge:
-                return "unknown"
+                return _ret("unverified", "login_wall")
 
             for sel in gone_selectors:
                 if await _check_selector(page, sel):
-                    return "removed"
+                    return _ret("removed", "gone_selector")
 
             for sel in present_selectors:
                 if await _check_selector(page, sel):
-                    return "failed"
+                    return _ret("failed", "present_selector")
 
             page_text_lower = obs.text.lower()
             for marker in unavailable_markers:
                 if marker.lower() in page_text_lower:
-                    return "removed"
+                    return _ret("removed", "unavailable_marker")
+
+            # Profile-redirect signal: Instagram redirects deleted posts to /username/.
+            if _is_profile_redirect(obs.url, target_url):
+                profile_url = obs.url
+
+                # Step 1: second navigation to guard against soft-block false positives.
+                if hasattr(page, "goto"):
+                    await page.goto(target_url)
+                obs2 = await observe(page)
+                _ev["url2"] = sanitize_challenge_url(obs2.url or "")
+                if obs2.login_wall or obs2.challenge:
+                    return _ret("unverified", "redirect_login_wall_second")
+                for sel in present_selectors:
+                    if await _check_selector(page, sel):
+                        return _ret("failed", "redirect_second_serves_post")
+
+                # Step 2: grid evidence on the profile page via direct DOM query.
+                shortcode = _extract_post_id(target_url)
+                if not shortcode:
+                    return _ret("unverified", "redirect_no_shortcode")
+                if hasattr(page, "goto"):
+                    await page.goto(profile_url)
+                obs_prof = await observe(page)
+                if obs_prof.login_wall or obs_prof.challenge:
+                    return _ret("unverified", "redirect_login_wall_profile")
+
+                # Poll DOM for anchors: retries every grid_poll_interval seconds until the
+                # grid paints or grid_poll_timeout expires.  Using the first non-empty snapshot
+                # keeps the health signal and the shortcode check on the same DOM state.
+                post_hrefs = await _poll_post_anchor_hrefs(
+                    page, poll_interval=grid_poll_interval, timeout=grid_poll_timeout
+                )
+                anchor_count = len(post_hrefs)
+                _ev["anchor_count"] = anchor_count
+                if anchor_count == 0:
+                    grid_diag = await _query_grid_diagnostics(page)
+                    logger.warning(
+                        "verify_deletion grid_timeout total_anchors=%s p_anchors=%s"
+                        " reel_anchors=%s body_text=%r",
+                        grid_diag.get("total_anchors", "?"),
+                        grid_diag.get("p_anchors", "?"),
+                        grid_diag.get("reel_anchors", "?"),
+                        (grid_diag.get("body_text_300") or "")[:300],
+                    )
+                    return _ret("unverified", "redirect_grid_empty")
+
+                shortcode_in_grid = any(f"/{shortcode}/" in href for href in post_hrefs)
+                _ev["shortcode_found"] = shortcode_in_grid
+                if shortcode_in_grid:
+                    return _ret("failed", "redirect_shortcode_present")
+                return _ret("removed", "redirect_shortcode_absent")
 
         except Exception:  # noqa: BLE001, S110
             pass
@@ -618,7 +789,7 @@ async def verify_deletion(
         if attempt < max_retries - 1:
             await asyncio.sleep(backoff_base**attempt)
 
-    # Emit diagnostics so the selector set can be corrected against what the page actually shows.
+    # Exhausted retries — collect diagnostics and emit a single WARNING.
     if last_obs is not None:
         diag: dict[str, Any] = {
             "final_url": sanitize_challenge_url(getattr(last_obs, "url", "") or ""),
@@ -631,6 +802,6 @@ async def verify_deletion(
                     diag[f"sel_{name}"] = await _check_selector(page, sel)
                 except Exception:  # noqa: BLE001
                     diag[f"sel_{name}"] = "error"
-        logger.warning("verify_deletion unknown diagnostics=%s", diag)
+        _ev["diagnostics"] = diag
 
-    return "unknown"
+    return _ret("unverified", "retries_exhausted")

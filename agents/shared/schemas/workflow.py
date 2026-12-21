@@ -30,6 +30,7 @@ class CampaignConsolidatedReport(BaseModel):
     supported_executions: int = 0
     guided_user_actions: int = 0
     confirmed_removals: int = 0
+    unverified: int = 0
     publicly_inaccessible: int = 0
     inconclusive: int = 0
     still_publicly_available: int = 0

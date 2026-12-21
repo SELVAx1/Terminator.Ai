@@ -951,7 +951,6 @@ class BrowserSessionConnector(SocialConnector):
                 target_url=source_url,
                 consent_verifier=consent_verifier,
                 model_caller=self._nav_model_caller,
-                max_steps=self._nav_max_steps,
                 confirms_before_deleting=self.selectors.confirms_before_deleting,
             )
             if del_result.status == "challenge":
@@ -978,12 +977,12 @@ class BrowserSessionConnector(SocialConnector):
                     status_note=del_result.reason,
                 )
             if del_result.status in ("step_limit", "time_limit"):
-                # Cap hits are UNKNOWN: never recorded as FAILED or removed.
+                # Cap hits are UNVERIFIED: never recorded as FAILED or removed.
                 return DeletionAttemptResult(
                     success=False,
-                    error_code="deletion_unknown",
+                    error_code="deletion_unverified",
                     status_note=(
-                        f"UNKNOWN: deletion agent hit {del_result.status} "
+                        f"UNVERIFIED: deletion agent hit {del_result.status} "
                         f"({del_result.reason}); recorded once and skipped."
                     ),
                 )
@@ -1022,11 +1021,11 @@ class BrowserSessionConnector(SocialConnector):
                     error_code="deletion_not_confirmed",
                     status_note="Deletion committed but post still appears present.",
                 )
-            if recheck == "unknown":
+            if recheck in ("unknown", "unverified"):
                 return DeletionAttemptResult(
                     success=False,
-                    error_code="deletion_unknown",
-                    status_note="Deletion committed but post-removal state could not be determined.",
+                    error_code="deletion_unverified",
+                    status_note="Deletion committed but evidence was insufficient to confirm removal.",
                 )
 
             # recheck == "removed": consume budget and return success.
