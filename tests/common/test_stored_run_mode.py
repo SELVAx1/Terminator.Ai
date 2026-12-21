@@ -73,7 +73,7 @@ class _LiveIGFakePage:
     async def wait_for_selector(self, sel: str) -> bool:
         return sel in self.selectors
 
-    async def observe_dom(self) -> dict:
+    async def observe_dom(self, **_kwargs) -> dict:
         if INSTAGRAM_SELECTORS.confirm_delete_button in self.selectors:
             return {
                 "url": self.url,

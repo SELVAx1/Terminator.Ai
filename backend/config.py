@@ -51,6 +51,14 @@ class Settings(BaseSettings):
     azure_foundry_project_endpoint: str = ""
     azure_foundry_model_deployment: str = "gpt-4.1"
 
+    # Deletion agent loop limits — size these together.
+    # Rule: deletion_max_steps × (expected latency per model call in seconds)
+    #       must be comfortably below deletion_max_wall_clock_seconds.
+    # At ~20 s/call, 30 steps ≈ 600 s — the two defaults are intentionally matched.
+    # Raise the wall clock proportionally whenever you raise the step cap.
+    deletion_max_steps: int = 30
+    deletion_max_wall_clock_seconds: float = 600.0
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

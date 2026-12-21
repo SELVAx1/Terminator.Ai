@@ -51,7 +51,7 @@ class _ScriptedFakePage:
             self._idx += 1
             self.url = self._current().get("url", self.url)
 
-    async def observe_dom(self) -> dict:
+    async def observe_dom(self, **_kwargs) -> dict:
         return dict(self._current())
 
     async def click_observed(self, index: int, element=None) -> None:

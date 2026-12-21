@@ -478,10 +478,15 @@ class PlaywrightBrowserPage:
         except _BROWSER_SAFE_ERRORS:
             return None
 
-    async def observe_dom(self) -> dict[str, Any]:
-        """Extract open dialog, visible interactive elements, and wall markers for navigation_agent."""
+    async def observe_dom(self, max_elements: int = 120) -> dict[str, Any]:
+        """Extract open dialog, visible interactive elements, and wall markers for navigation_agent.
+
+        ``max_elements`` is passed to the JS as the element stamp cap so that the Python
+        normalisation cap (DEFAULT_MAX_ELEMENTS in navigation_agent) and the JS stamp cap
+        are always the same value and cannot diverge.
+        """
         observe_script = """
-        () => {
+        (cap) => {
             document.querySelectorAll('[data-terminator-nav-idx]').forEach((n) => {
                 n.removeAttribute('data-terminator-nav-idx');
             });
@@ -549,9 +554,11 @@ class PlaywrightBrowserPage:
             const ordered = activeDialog
                 ? elements.filter((e) => e.in_dialog).concat(elements.filter((e) => !e.in_dialog))
                 : elements;
-            const capped = ordered.slice(0, 120);
+            const capped = ordered.slice(0, cap);
             capped.forEach((entry, i) => {
-                entry._el.setAttribute('data-terminator-nav-idx', String(i + 1));
+                const idx = i + 1;
+                entry._el.setAttribute('data-terminator-nav-idx', String(idx));
+                entry.selector = '[data-terminator-nav-idx="' + String(idx) + '"]';
             });
 
             const bodyLower = String((document.body && document.body.innerText) || '').slice(0, 2000).toLowerCase();
@@ -577,9 +584,11 @@ class PlaywrightBrowserPage:
         }
         """
 
+        _cap = max(1, max_elements)
+
         async def _do() -> Any:
             page = await self._ensure_page_inner()
-            return await page.evaluate(observe_script)
+            return await page.evaluate(observe_script, _cap)
 
         try:
             snap = await self._on_pw_loop(_do())
@@ -1228,7 +1237,10 @@ class PlaywrightBrowserPage:
                     await self._pw.stop()
                 self._pw = None
 
-        await self._on_pw_loop(_do())
+        try:
+            await self._on_pw_loop(_do())
+        except RuntimeError:
+            pass  # loop thread already stopped — context was already cleaned up on first close
         if self._loop_thread is not None:
             self._loop_thread.stop()
 

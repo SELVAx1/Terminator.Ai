@@ -104,7 +104,7 @@ class MockBrowserPage:
     async def extract_feed_items(self, max_items: int = 50) -> list[DiscoveredItem]:
         return self.feed_items[:max_items]
 
-    async def observe_dom(self) -> dict:
+    async def observe_dom(self, **_kwargs) -> dict:
         if TWITTER_SELECTORS.confirm_delete_button in self.selectors:
             return {
                 "url": self.url,

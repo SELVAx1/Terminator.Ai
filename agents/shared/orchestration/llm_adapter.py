@@ -38,6 +38,10 @@ def _optional_error(module_path: str, attr: str) -> tuple[type[BaseException], .
         return ()
 
 
+_MAX_429_RETRIES = 3
+_429_DEFAULT_BACKOFF = 10.0
+_429_BACKOFF_MARGIN = 1.0
+
 _SDK_CALL_ERRORS: tuple[type[BaseException], ...] = (
     RuntimeError,
     ValueError,
@@ -64,6 +68,54 @@ _MODEL_NOT_FOUND_PHRASES: tuple[str, ...] = (
     "model_not_found",
     "invalid_argument",
 )
+
+
+def _is_rate_limit(exc: BaseException) -> bool:
+    """Return True if exc is a 429 / rate-limit error from any supported SDK."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code is not None:
+        try:
+            if int(code) == 429:
+                return True
+        except (TypeError, ValueError):
+            pass
+    text = str(exc).lower()
+    return "429" in text or "rate_limit" in text or "resource_exhausted" in text
+
+
+def _extract_retry_after(exc: BaseException) -> float | None:
+    """Extract retry-after seconds from a 429 error's RetryInfo, or return None."""
+    # Google genai.errors.APIError stores details in response_json["error"]["details"]
+    response_json = getattr(exc, "response_json", None) or {}
+    details: list[Any] = []
+    if isinstance(response_json, dict):
+        error = response_json.get("error") or {}
+        if isinstance(error, dict):
+            details = list(error.get("details") or [])
+    if not details:
+        details = list(getattr(exc, "details", None) or [])
+    for detail in details:
+        if not isinstance(detail, dict):
+            continue
+        delay = detail.get("retryDelay") or detail.get("retry_delay")
+        if delay:
+            if isinstance(delay, dict):
+                secs = float(delay.get("seconds") or 0)
+                nanos = float(delay.get("nanos") or 0)
+                return secs + nanos / 1e9
+            s = str(delay).strip()
+            if s.endswith("s"):
+                try:
+                    return float(s[:-1])
+                except ValueError:
+                    pass
+    retry_after = getattr(exc, "retry_after", None)
+    if retry_after is not None:
+        try:
+            return float(retry_after)
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 class LLMAdvisoryError(RuntimeError):
@@ -324,53 +376,66 @@ async def run_live_advisory(
     if (cfg.app_env == "test" or "PYTEST_CURRENT_TEST" in os.environ) and client_override is None:
         return LLMAdvisoryResult(text="", used_live_sdk=False, sdk_name="deterministic")
 
-    try:
-        if framework == AgentFramework.GOOGLE_ADK and (
-            client_override is not None or _is_real_google_key(cfg)
-        ):
-            return await asyncio.wait_for(
-                _run_google_adk_turn(
-                    model_name=model_name,
-                    system_instruction=system_instruction,
-                    prompt=prompt,
-                    api_key=cfg.google_api_key,
-                    client_override=client_override,
-                ),
-                timeout=timeout_seconds,
-            )
-        if framework == AgentFramework.AZURE_FOUNDRY and (
-            client_override is not None or _is_real_azure_endpoint(cfg)
-        ):
-            return await asyncio.wait_for(
-                _run_azure_foundry_turn(
-                    deployment_name=model_name,
-                    system_instruction=system_instruction,
-                    prompt=prompt,
-                    endpoint=cfg.azure_foundry_project_endpoint,
-                    client_override=client_override,
-                ),
-                timeout=timeout_seconds,
-            )
-    except _SDK_CALL_ERRORS as exc:
-        exc_lower = str(exc).lower()
-        if any(phrase in exc_lower for phrase in _MODEL_NOT_FOUND_PHRASES):
-            alts = _suggest_models(_cached_model_list, 5)
-            logger.warning(
-                "Live %s model '%s' not found or permission error; alternatives: %s",
+    for _attempt in range(_MAX_429_RETRIES + 1):
+        try:
+            if framework == AgentFramework.GOOGLE_ADK and (
+                client_override is not None or _is_real_google_key(cfg)
+            ):
+                return await asyncio.wait_for(
+                    _run_google_adk_turn(
+                        model_name=model_name,
+                        system_instruction=system_instruction,
+                        prompt=prompt,
+                        api_key=cfg.google_api_key,
+                        client_override=client_override,
+                    ),
+                    timeout=timeout_seconds,
+                )
+            if framework == AgentFramework.AZURE_FOUNDRY and (
+                client_override is not None or _is_real_azure_endpoint(cfg)
+            ):
+                return await asyncio.wait_for(
+                    _run_azure_foundry_turn(
+                        deployment_name=model_name,
+                        system_instruction=system_instruction,
+                        prompt=prompt,
+                        endpoint=cfg.azure_foundry_project_endpoint,
+                        client_override=client_override,
+                    ),
+                    timeout=timeout_seconds,
+                )
+            break  # no live SDK configured — skip retry loop
+        except _SDK_CALL_ERRORS as exc:
+            if _attempt < _MAX_429_RETRIES and _is_rate_limit(exc):
+                _delay = (_extract_retry_after(exc) or _429_DEFAULT_BACKOFF) + _429_BACKOFF_MARGIN
+                logger.warning(
+                    "Live %s rate-limited (attempt %d/%d); retrying in %.1fs",
+                    framework.value,
+                    _attempt + 1,
+                    _MAX_429_RETRIES,
+                    _delay,
+                )
+                await asyncio.sleep(_delay)
+                continue
+            exc_lower = str(exc).lower()
+            if any(phrase in exc_lower for phrase in _MODEL_NOT_FOUND_PHRASES):
+                alts = _suggest_models(_cached_model_list, 5)
+                logger.warning(
+                    "Live %s model '%s' not found or permission error; alternatives: %s",
+                    framework.value,
+                    model_name,
+                    ", ".join(alts) if alts else "(none cached — run check_model for suggestions)",
+                )
+            logger.error(
+                "Live %s advisory failed (%s): %s",
                 framework.value,
-                model_name,
-                ", ".join(alts) if alts else "(none cached — run check_model for suggestions)",
+                type(exc).__name__,
+                exc,
             )
-        logger.error(
-            "Live %s advisory failed (%s): %s",
-            framework.value,
-            type(exc).__name__,
-            exc,
-        )
-        raise LLMAdvisoryError(
-            framework=framework,
-            error_type=type(exc).__name__,
-            detail=str(exc),
-        ) from exc
+            raise LLMAdvisoryError(
+                framework=framework,
+                error_type=type(exc).__name__,
+                detail=str(exc),
+            ) from exc
 
     return LLMAdvisoryResult(text="", used_live_sdk=False, sdk_name="deterministic")

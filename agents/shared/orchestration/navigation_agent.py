@@ -313,7 +313,7 @@ async def observe(
     """Return a structured Observation with compact text representation for the current page."""
     snap: dict[str, Any]
     if hasattr(page, "observe_dom"):
-        raw = await page.observe_dom()
+        raw = await page.observe_dom(max_elements=max_elements)
         snap = dict(raw) if isinstance(raw, dict) else {}
     else:
         snap = {
@@ -665,10 +665,13 @@ async def auto_dismiss_overlay(page: Any) -> bool:
         if el.name in _OVERLAY_DISMISS_NAMES:
             if hasattr(page, "click_observed"):
                 await page.click_observed(el.index, el)
+                logger.info("auto_dismiss_overlay found=%r dismissed=True", el.name)
                 return True
             if el.selector and hasattr(page, "click"):
                 await page.click(el.selector)
+                logger.info("auto_dismiss_overlay found=%r dismissed=True", el.name)
                 return True
+    logger.debug("auto_dismiss_overlay found=None dismissed=False")
     return False
 
 

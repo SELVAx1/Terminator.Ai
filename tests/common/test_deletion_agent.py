@@ -28,7 +28,7 @@ class _FakePage:
     def _current(self) -> dict[str, Any]:
         return self._states[min(self._idx, len(self._states) - 1)]
 
-    async def observe_dom(self) -> dict[str, Any]:
+    async def observe_dom(self, **_kwargs) -> dict[str, Any]:
         return self._current()
 
     async def click_observed(self, index: int, element: Any = None) -> None:
@@ -320,7 +320,7 @@ class _RecheckPage:
             return self._has_present
         return False
 
-    async def observe_dom(self) -> dict[str, Any]:
+    async def observe_dom(self, **_kwargs) -> dict[str, Any]:
         if self._raise_on_observe:
             raise RuntimeError("network error")
         return {
@@ -401,7 +401,7 @@ class _OverlayPage:
     def _current(self) -> dict[str, Any]:
         return self._states[min(self._idx, len(self._states) - 1)]
 
-    async def observe_dom(self) -> dict[str, Any]:
+    async def observe_dom(self, **_kwargs) -> dict[str, Any]:
         return self._current()
 
     async def click_observed(self, index: int, element: Any = None) -> None:
@@ -1158,3 +1158,104 @@ async def test_three_invalid_actions_exhaust_to_stopped():
     assert "invalid_action_exhausted" in result.reason
     # Exactly 3 steps taken (each bad action counts toward the cap).
     assert result.steps_taken == 3
+
+
+async def test_repeated_commit_refusal_produces_action_not_available():
+    """When request_commit is refused twice with the same index the second returns action_not_available.
+
+    The state has no dialog, so the commit guard fails at check 3 with
+    ``not_in_dialog:no_dialog_context`` on every attempt.
+    First attempt → ``commit_refused:…``
+    Second attempt with identical (request_commit, 1) key → ``action_not_available:repeated_commit_refusal…``
+    """
+    state = {
+        "url": "https://example.com/p/POST1/",
+        "title": "Post",
+        "dialog": None,
+        "elements": [
+            {
+                "role": "button",
+                "name": "Delete",
+                "clickable": True,
+                "in_dialog": False,
+                "selector": '[data-terminator-nav-idx="1"]',
+            }
+        ],
+    }
+    page = _FakePage([state])
+    model = _make_model([
+        {"action": "request_commit", "index": 1, "reason": "attempt 1"},
+        {"action": "request_commit", "index": 1, "reason": "attempt 2"},
+        {"action": "stop", "reason": "done"},
+    ])
+
+    result = await run_deletion(
+        page,
+        target_id="POST1",
+        target_url="https://example.com/p/POST1/",
+        model_caller=model,
+        max_steps=10,
+    )
+
+    assert result.status == "stopped"
+    assert page.clicks == [], "No destructive click should fire while guard is refusing"
+    commit_records = [r for r in result.transcript if r.tool == "request_commit"]
+    assert len(commit_records) == 2
+    # First refusal is a plain commit_refused
+    assert commit_records[0].result.startswith("commit_refused:")
+    # Second refusal on the same index escalates to action_not_available
+    assert "action_not_available:repeated_commit_refusal" in commit_records[1].result
+
+
+async def test_overlay_after_click_is_dismissed_on_next_iteration():
+    """An overlay appearing after a plain click() is auto-dismissed on the following iteration.
+
+    Before the Item-5 fix, _needs_overlay_dismiss was only re-armed after navigate/open_post,
+    so a pop-up that appeared after a click was never dismissed.  After the fix it is re-armed
+    whenever tool_result == "clicked".
+    """
+    # State 0: post page, no overlay — model clicks "Options"
+    state_0 = {
+        "url": "https://example.com/p/POST1/",
+        "title": "Post",
+        "dialog": None,
+        "elements": [
+            {"role": "button", "name": "Options", "clickable": True, "in_dialog": False}
+        ],
+    }
+    # State 1 (after click): overlay appeared with "Not Now" dismiss control
+    state_1 = {
+        "url": "https://example.com/p/POST1/",
+        "title": "Post",
+        "dialog": None,
+        "elements": [
+            {"role": "button", "name": "Not Now", "clickable": True, "in_dialog": False}
+        ],
+    }
+    # State 2 (after auto-dismiss): clean page — model stops
+    state_2 = {
+        "url": "https://example.com/p/POST1/",
+        "title": "Post",
+        "dialog": None,
+        "elements": [],
+    }
+    page = _FakePage([state_0, state_1, state_2])
+    model = _make_model([
+        {"action": "click", "index": 1, "reason": "open options"},
+        {"action": "stop", "reason": "done"},
+    ])
+
+    result = await run_deletion(
+        page,
+        target_id="POST1",
+        target_url="https://example.com/p/POST1/",
+        model_caller=model,
+        max_steps=10,
+        confirms_before_deleting=True,
+    )
+
+    assert result.status == "stopped"
+    clicked_names = [name for _, name in page.clicks]
+    assert "Not Now" in clicked_names, (
+        "auto_dismiss_overlay should have clicked 'Not Now' after the click action"
+    )

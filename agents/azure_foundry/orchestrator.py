@@ -3,7 +3,6 @@
 import time
 from uuid import UUID
 
-from agents.azure_foundry.agents.specialists import build_foundry_specialists
 from agents.azure_foundry.tools import build_foundry_toolset
 from agents.azure_foundry.workflows import FoundryWorkflowRecorder
 from agents.shared.orchestration.llm_adapter import run_live_advisory
@@ -29,7 +28,6 @@ class FoundryOrchestrator:
         self.deployment_name = deployment_name
         self.instructions = load_agent_prompt("orchestrator")
         self.foundry_tools = build_foundry_toolset(toolset)
-        self.specialists = build_foundry_specialists(deployment_name, self.foundry_tools)
         self.recorder = FoundryWorkflowRecorder(repo=repo, deployment_name=deployment_name)
 
     async def execute_campaign(

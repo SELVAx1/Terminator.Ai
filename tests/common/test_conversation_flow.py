@@ -178,7 +178,7 @@ class _ConversationalFakePage:
     async def extract_profile_items(self, **_kwargs) -> list[DiscoveredItem]:
         return self.items
 
-    async def observe_dom(self) -> dict:
+    async def observe_dom(self, **_kwargs) -> dict:
         if TWITTER_SELECTORS.confirm_delete_button in self.selectors:
             return {
                 "url": self.url,

@@ -1,17 +1,17 @@
-"""Agent-driven browser deletion loop with 3-check atomic commit guard.
+"""Agent-driven browser deletion loop with 5-check atomic commit guard.
 
 Replaces the hardcoded connector deletion flow with a closed-action-vocabulary
 agent loop. The agent navigates to the target post, opens its options menu, and
-calls ``commit_deletion(index)`` (aliased as ``request_commit``) once the
-confirmation dialog is ready.
+calls ``request_commit(index)`` once the confirmation dialog is ready.
 
-``commit_deletion`` is guarded by three sequential checks before any click:
+``request_commit`` is guarded by five sequential checks before any click:
 
 1. Consent token is valid and covers this item_id (consent_verifier called here;
    any exception, including ``ConsentViolationError``, propagates immediately).
-2. The post identifier is present in the current page URL (structural).
-3. The commit target is the confirmation control inside a deletion dialog with a
-   destructive element name (``in_dialog=True`` + name matches delete/remove/…).
+2. The post identifier extracted from current URL matches the approved target ID.
+3. Dialog context is non-empty and its heading matches a deletion confirmation.
+4. Element has a non-empty identifying selector (page can locate it unambiguously).
+5. Element is inside the dialog (``in_dialog=True``) with a destructive accessible name.
 
 Cap hits (step_limit, time_limit) are UNKNOWN: they never become FAILED or removed.
 Verification runs outside this loop in the caller (connector).
@@ -46,8 +46,8 @@ from backend.security.sanitization import sanitize_challenge_url
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MAX_STEPS = 40
-DEFAULT_MAX_WALL_CLOCK_SECONDS = 300.0
+DEFAULT_MAX_STEPS = 30
+DEFAULT_MAX_WALL_CLOCK_SECONDS = 600.0
 MAX_INVALID_ACTION_RETRIES = 3
 
 _DESTRUCTIVE_NAME_RE = re.compile(r"\b(?:delete|remove|discard|confirm)\b", re.IGNORECASE)
@@ -239,11 +239,10 @@ async def run_deletion(
     max_wall_clock_seconds: float = DEFAULT_MAX_WALL_CLOCK_SECONDS,
     confirms_before_deleting: bool = False,
 ) -> DeletionAgentResult:
-    """Agent loop for single-item browser deletion; commit is guarded by 3 checks.
+    """Agent loop for single-item browser deletion; commit is guarded by 5 checks.
 
     Cap hits (step_limit, time_limit) are UNKNOWN — never FAILED or removed.
     Verification of post absence runs in the caller after ``committed`` is returned.
-    Both ``commit_deletion`` and ``request_commit`` are accepted as the commit action.
 
     ``confirms_before_deleting`` is forwarded to ``act()``: when True (Instagram, Twitter)
     clicking a destructive-named menu item that is NOT inside the deletion confirmation
@@ -256,10 +255,19 @@ async def run_deletion(
     instead feeds back ``action_not_available:repeated_refusal`` and resets the guard.
     Both count toward the step cap; a stubborn agent still terminates as ``step_limit``.
     """
+    # Resolve runtime limits from settings when caller relies on code defaults.
+    _cfg = get_settings()
+    if max_steps == DEFAULT_MAX_STEPS:
+        max_steps = int(getattr(_cfg, "deletion_max_steps", DEFAULT_MAX_STEPS))
+    if max_wall_clock_seconds == DEFAULT_MAX_WALL_CLOCK_SECONDS:
+        max_wall_clock_seconds = float(getattr(_cfg, "deletion_max_wall_clock_seconds", DEFAULT_MAX_WALL_CLOCK_SECONDS))
+
     logger.info(
-        "DELETION_AGENT item_id=%s target_url=%s",
+        "DELETION_AGENT item_id=%s target_url=%s max_steps=%d max_wall_clock_seconds=%.0f",
         target_id,
         sanitize_challenge_url(target_url),
+        max_steps,
+        max_wall_clock_seconds,
     )
     caller = model_caller or _default_deletion_model_caller
     transcript: list[DeletionStepRecord] = []
@@ -427,12 +435,19 @@ async def run_deletion(
                 consent_verifier=consent_verifier,
             )
             if not guard_ok:
-                refusal = f"commit_refused: {guard_msg}"
-                logger.info(
-                    "del_agent_commit_refused index=%s reason=%r",
-                    action.index,
-                    guard_msg,
-                )
+                refusal_key = ("request_commit", action.index)
+                if last_refused_key == refusal_key:
+                    refusal = f"action_not_available:repeated_commit_refusal — {guard_msg}"
+                    last_refused_key = None
+                    logger.info("del_agent_repeated_commit_refusal index=%s", action.index)
+                else:
+                    refusal = f"commit_refused: {guard_msg}"
+                    last_refused_key = refusal_key
+                    logger.info(
+                        "del_agent_commit_refused index=%s reason=%r",
+                        action.index,
+                        guard_msg,
+                    )
                 record.result = refusal
                 transcript.append(record)
                 last_tool_result = refusal
@@ -479,8 +494,8 @@ async def run_deletion(
                 page, action, observation=obs, confirms_before_deleting=confirms_before_deleting
             )
             last_refused_key = None  # successful action clears the repeat-refusal tracker
-            # Re-arm overlay dismissal after any navigation so post-load overlays are cleared.
-            if tool_result.startswith(("navigated_to:", "opened_post:")):
+            # Re-arm overlay dismissal after any page-changing action.
+            if tool_result.startswith(("navigated_to:", "opened_post:")) or tool_result == "clicked":
                 _needs_overlay_dismiss = True
         except DestructiveActionRefused as exc:
             # Return the refusal as a tool result so the agent can try a different approach.

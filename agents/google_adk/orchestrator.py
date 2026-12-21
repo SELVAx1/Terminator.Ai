@@ -3,7 +3,6 @@
 import time
 from uuid import UUID
 
-from agents.google_adk.agents.specialists import build_adk_specialists
 from agents.google_adk.callbacks import ADKTelemetryCallback
 from agents.google_adk.tools import build_adk_function_tools
 from agents.shared.orchestration.llm_adapter import run_live_advisory
@@ -29,7 +28,6 @@ class ADKOrchestrator:
         self.model_name = model_name
         self.instruction = load_agent_prompt("orchestrator")
         self.tools = build_adk_function_tools(toolset)
-        self.specialists = build_adk_specialists(model_name, self.tools)
         self.callbacks = ADKTelemetryCallback(repo=repo, model_name=model_name)
 
     async def execute_campaign(

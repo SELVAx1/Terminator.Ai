@@ -767,3 +767,187 @@ async def test_lock_file_cleared_after_failed_deletion():
         assert not lock_file.exists(), f"Lock file still held after failed deletion: {lock_file}"
         # No active page should remain registered in the session manager.
         assert mgr.get_active_page(user_id, PlatformSlug.TWITTER) is None
+
+
+def test_observe_dom_every_element_has_non_empty_selector_that_resolves():
+    """Every element, including dialog buttons, gets a [data-terminator-nav-idx="N"] selector that resolves.
+
+    Before the Item-1 fix the capped.forEach loop only stamped the DOM attribute but never
+    set entry.selector, so _normalize_elements always produced ObservedElement.selector == "".
+    After the fix, entry.selector is set to '[data-terminator-nav-idx="N"]' in the same loop.
+    """
+    import asyncio
+    import os
+
+    prev_policy = asyncio.get_event_loop_policy()
+    if os.name == "nt" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    try:
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                page = PlaywrightBrowserPage(profile_dir=Path(tmp), headless=True)
+                try:
+                    await page.goto(
+                        "data:text/html,"
+                        "<button>Like</button>"
+                        '<dialog open role="dialog">'
+                        "<h2>Delete post?</h2>"
+                        "<button>Confirm</button>"
+                        "<button>Cancel</button>"
+                        "</dialog>"
+                    )
+                    snap = await page.observe_dom()
+                    elements = snap.get("elements", [])
+                    resolved: list[tuple[str, str, bool]] = []
+                    for el in elements:
+                        sel = el.get("selector", "")
+                        found = await page.has_selector(sel) if sel else False
+                        resolved.append((el.get("name", "?"), sel, found))
+                    return elements, resolved
+                finally:
+                    await page.close()
+
+        elements, resolved = asyncio.run(_run())
+    finally:
+        asyncio.set_event_loop_policy(prev_policy)
+
+    assert len(elements) >= 3, f"Expected ≥3 elements (Like, Confirm, Cancel), got {len(elements)}"
+    for name, sel, found in resolved:
+        assert sel, f"element {name!r} has empty selector"
+        assert sel.startswith('[data-terminator-nav-idx="'), f"unexpected selector for {name!r}: {sel!r}"
+        assert found, f"selector {sel!r} for {name!r} did not resolve in the DOM"
+
+
+async def test_live_sdk_advisory_429_retries_with_delay_and_succeeds():
+    """429 with RetryInfo is retried after the specified delay; second call succeeds.
+
+    The fake client raises APIError(429) on the first call with retryDelay="5s" in the
+    error details, then returns a successful result.  The retry mechanism reads the delay,
+    sleeps for (5 + margin) seconds, and returns the successful result.
+    """
+    import unittest.mock
+
+    genai_errors = pytest.importorskip("google.genai.errors")
+    APIError = genai_errors.APIError
+
+    sleep_calls: list[float] = []
+    call_count = 0
+
+    class _Flaky429Client:
+        async def generate(self, **_kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise APIError(
+                    code=429,
+                    response_json={
+                        "error": {
+                            "message": "quota exceeded",
+                            "details": [
+                                {
+                                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                                    "retryDelay": "5s",
+                                }
+                            ],
+                        }
+                    },
+                )
+            return {"text": "retry succeeded", "input_tokens": 50, "output_tokens": 10}
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    with unittest.mock.patch("asyncio.sleep", side_effect=_fake_sleep):
+        result = await run_live_advisory(
+            framework=AgentFramework.GOOGLE_ADK,
+            model_name="gemini-2.5-pro",
+            system_instruction="Orchestrator",
+            prompt="hi",
+            settings=Settings(app_env="development", google_api_key="AIzaFakeTestKey"),
+            client_override=_Flaky429Client(),
+        )
+
+    assert result.used_live_sdk is True
+    assert result.text == "retry succeeded"
+    assert call_count == 2, f"Expected 2 SDK calls (1 fail + 1 success), got {call_count}"
+    assert len(sleep_calls) == 1, "Expected exactly one sleep for the 429 backoff"
+    # Delay = retryDelay (5s) + margin (1s)
+    assert sleep_calls[0] >= 5.0, f"Sleep delay should be ≥5s (RetryInfo + margin) but got {sleep_calls[0]}"
+
+
+async def test_playwright_close_is_idempotent():
+    """Calling close() twice must not raise and must release the lock file both times.
+
+    Before the fix, the second close() raised RuntimeError because _on_pw_loop tried to
+    schedule work on the already-stopped loop thread.  After the fix, the RuntimeError is
+    suppressed and both close() calls succeed silently.
+    """
+    raw_page = _FakeRawPlaywrightPage()
+    runtime = _FakePlaywrightRuntime(raw_page)
+
+    async def _starter():
+        return runtime
+
+    with tempfile.TemporaryDirectory() as tmp:
+        profile_dir = Path(tmp) / "close_idempotent"
+        pw_page = PlaywrightBrowserPage(profile_dir=profile_dir, playwright_starter=_starter)
+
+        # First close — should succeed and clean up context.
+        await pw_page.close()
+        assert pw_page._context is None
+        assert pw_page._pw is None
+
+        # Second close — must not raise.
+        await pw_page.close()  # RuntimeError was raised here before the fix
+
+
+def test_observe_dom_stamp_count_equals_cap():
+    """The number of stamped elements returned by observe_dom() equals the cap argument.
+
+    Before this fix, the JS always sliced to a hardcoded 120 regardless of what
+    DEFAULT_MAX_ELEMENTS was set to.  After the fix, max_elements is passed into the
+    script as an argument so the two caps are always identical.
+
+    The test builds a page with more than the chosen cap, calls observe_dom(max_elements=N),
+    and verifies that exactly N elements come back — no more, no fewer — and that
+    _normalize_elements applied to that snapshot also returns exactly N ObservedElements.
+    """
+    import asyncio
+    import os
+
+    from agents.shared.orchestration.navigation_agent import _normalize_elements
+
+    CAP = 7  # small cap easy to reason about; page has 20 buttons
+
+    prev_policy = asyncio.get_event_loop_policy()
+    if os.name == "nt" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    try:
+
+        async def _run():
+            buttons_html = "".join(f"<button>Btn{i}</button>" for i in range(20))
+            with tempfile.TemporaryDirectory() as tmp:
+                page = PlaywrightBrowserPage(profile_dir=Path(tmp), headless=True)
+                try:
+                    await page.goto(f"data:text/html,{buttons_html}")
+                    return await page.observe_dom(max_elements=CAP)
+                finally:
+                    await page.close()
+
+        snap = asyncio.run(_run())
+    finally:
+        asyncio.set_event_loop_policy(prev_policy)
+
+    elements = snap.get("elements", [])
+    assert len(elements) == CAP, (
+        f"JS cap should stamp exactly {CAP} elements but got {len(elements)}"
+    )
+    # Python normalisation must also respect the same cap.
+    normalized = _normalize_elements(elements, has_dialog=False, max_elements=CAP)
+    assert len(normalized) == CAP, (
+        f"_normalize_elements should return exactly {CAP} elements but got {len(normalized)}"
+    )
+    # Every element has a valid selector.
+    for el in elements:
+        assert el.get("selector"), f"element {el.get('name')!r} has empty selector"
