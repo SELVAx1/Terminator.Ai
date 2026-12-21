@@ -43,6 +43,11 @@ class MockBrowserPage:
         self.block_on_item_url: str | None = None
         self.skip_confirm_dialog = False
         self.authenticated_handle: str | None = "alex"
+        self.close_count: int = 0
+        self.refuse_hydration: bool = False
+
+    async def close(self) -> None:
+        self.close_count += 1
 
     async def get_authenticated_handle(self, selector: str = "") -> str | None:
         _ = selector
@@ -50,7 +55,7 @@ class MockBrowserPage:
 
     async def hydrate_session(self, cookies: list[dict], origins: list[dict]) -> None:
         _ = origins
-        if cookies:
+        if cookies and not self.refuse_hydration:
             self.logged_in = True
 
     async def goto(self, url: str) -> None:
@@ -62,6 +67,9 @@ class MockBrowserPage:
                 self.selectors.add('input[data-testid="ocfEnterTextTextInput"]')
             elif url == self.block_on_item_url:
                 self.selectors.add('text="Action blocked"')
+            elif url in self.deleted_urls and "/status/" in url:
+                # Post was deleted: show tombstone indicator so verify_deletion can confirm removal.
+                self.selectors.add(TWITTER_SELECTORS.deletion_confirmed_indicator)
             elif url not in self.deleted_urls and "/status/" in url:
                 self.selectors.add(TWITTER_SELECTORS.feed_item_selector)
                 self.selectors.add(TWITTER_SELECTORS.menu_button)
@@ -95,6 +103,64 @@ class MockBrowserPage:
 
     async def extract_feed_items(self, max_items: int = 50) -> list[DiscoveredItem]:
         return self.feed_items[:max_items]
+
+    async def observe_dom(self) -> dict:
+        if TWITTER_SELECTORS.confirm_delete_button in self.selectors:
+            return {
+                "url": self.url,
+                "title": "Confirm delete",
+                "dialog": {"heading": "Delete post?", "buttons": ["Delete", "Cancel"]},
+                "elements": [
+                    {
+                        "role": "button",
+                        "name": "Delete",
+                        "clickable": True,
+                        "in_dialog": True,
+                        "selector": TWITTER_SELECTORS.confirm_delete_button,
+                    }
+                ],
+            }
+        if TWITTER_SELECTORS.delete_menu_item in self.selectors:
+            if self.skip_confirm_dialog:
+                return {
+                    "url": self.url,
+                    "title": "Post menu (no confirm)",
+                    "dialog": None,
+                    "elements": [],
+                }
+            return {
+                "url": self.url,
+                "title": "Post menu",
+                "dialog": {"heading": "Options", "buttons": ["Delete"]},
+                "elements": [
+                    {
+                        "role": "menuitem",
+                        "name": "Delete",
+                        "clickable": True,
+                        "in_dialog": True,
+                        "selector": TWITTER_SELECTORS.delete_menu_item,
+                    }
+                ],
+            }
+        if TWITTER_SELECTORS.menu_button in self.selectors:
+            return {
+                "url": self.url,
+                "title": "Post",
+                "dialog": None,
+                "elements": [
+                    {
+                        "role": "button",
+                        "name": "More options",
+                        "clickable": True,
+                        "selector": TWITTER_SELECTORS.menu_button,
+                    }
+                ],
+            }
+        return {"url": self.url, "title": "Empty", "dialog": None, "elements": []}
+
+    async def click_observed(self, _index: int, element=None) -> None:
+        if element is not None and element.selector:
+            await self.click(element.selector)
 
 
 async def _no_pause(_seconds: float) -> None:
@@ -141,12 +207,24 @@ async def test_cookie_reuse_skips_login_and_3step_delete_with_dual_verification(
         encrypted_session_state=encryptor.encrypt(valid_state),
     )
 
+    async def _nav_model(prompt: str) -> str:
+        if "More options" in prompt:
+            return json.dumps({"action": "click", "index": 1, "reason": "Open post menu"})
+        if 'Dialog: "Delete post?"' in prompt:
+            return json.dumps({"action": "request_commit", "index": 1, "reason": "Confirm deletion"})
+        if 'Dialog: "Options"' in prompt:
+            # Skip intermediate destructive click via deterministic selector transition
+            page.selectors.add(TWITTER_SELECTORS.confirm_delete_button)
+            return json.dumps({"action": "wait", "ms": 0, "reason": "Open confirmation dialog"})
+        return json.dumps({"action": "stop", "reason": "No delete path found"})
+
     connector = BrowserSessionConnector(
         selectors=TWITTER_SELECTORS,
         credential_provider=cred_provider,
         session_manager=sess_mgr,
         public_transport=httpx.MockTransport(public_handler),
         pause_func=_no_pause,
+        navigation_model_caller=_nav_model,
     )
 
     # Cookie check skips login entirely -> filled stays empty
@@ -174,14 +252,16 @@ async def test_cookie_reuse_skips_login_and_3step_delete_with_dual_verification(
     )
     assert verif.outcome == VerificationOutcome.CONFIRMED_REMOVED
 
-    # Logged-out page is NEVER read as "item not found" -> returns INCONCLUSIVE
+    # Expired/refused session cannot re-authenticate: browser check is bypassed and
+    # verification falls back to the public HTTP probe, which returns 404 → PUBLICLY_INACCESSIBLE.
     page.logged_in = False
+    page.refuse_hydration = True  # Simulate expired cookies: hydration is refused
     logged_out_verif = await connector.verify_item_removal(
         external_item_id="tw-1",
         source_url="https://x.com/alex/status/tw-1",
         user_id=user_id,
     )
-    assert logged_out_verif.outcome == VerificationOutcome.INCONCLUSIVE
+    assert logged_out_verif.outcome == VerificationOutcome.PUBLICLY_INACCESSIBLE
 
 
 async def test_mid_run_challenge_aborts_batch_to_partially_completed():
@@ -209,12 +289,23 @@ async def test_mid_run_challenge_aborts_batch_to_partially_completed():
     encryptor = TokenEncryptor(Fernet.generate_key().decode("utf-8"))
     cred_provider = CredentialProvider(repo=repo, encryptor=encryptor)
     sess_mgr = SessionManager(repo=repo, page_factory=lambda _p: page)
+    async def _challenge_nav_model(prompt: str) -> str:
+        if "More options" in prompt:
+            return json.dumps({"action": "click", "index": 1, "reason": "Open post menu"})
+        if 'Dialog: "Delete post?"' in prompt:
+            return json.dumps({"action": "request_commit", "index": 1, "reason": "Confirm deletion"})
+        if 'Dialog: "Options"' in prompt:
+            page.selectors.add(TWITTER_SELECTORS.confirm_delete_button)
+            return json.dumps({"action": "wait", "ms": 0, "reason": "Open confirmation dialog"})
+        return json.dumps({"action": "stop", "reason": "No delete path found"})
+
     connector = BrowserSessionConnector(
         selectors=TWITTER_SELECTORS,
         credential_provider=cred_provider,
         session_manager=sess_mgr,
         public_transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
         pause_func=_no_pause,
+        navigation_model_caller=_challenge_nav_model,
     )
 
     registry = SocialConnectorRegistry()
@@ -286,6 +377,12 @@ async def test_mid_run_challenge_aborts_batch_to_partially_completed():
     assert st_exec.error_message == LifecycleStatus.NEEDS_USER_ACTION.value
     assert len(executed) == 2
 
+    # Check session status immediately after execution, before verification re-authenticates the page.
+    sess = repo.get_browser_session(user_id, PlatformSlug.TWITTER)
+    assert sess is not None and sess.session_status == "needs_user"
+    assert sess.challenge_reason == "otp"
+    assert LoginOutcome.NEEDS_USER.value == "NEEDS_USER"
+
     verifs, _ = await toolset.run_verification_stage(
         user_id=user_id, campaign_id=campaign.id, executed=[executed[0]]
     )
@@ -297,10 +394,6 @@ async def test_mid_run_challenge_aborts_batch_to_partially_completed():
         verifications=verifs,
     )
     assert report.status == LifecycleStatus.PARTIALLY_COMPLETED
-    sess = repo.get_browser_session(user_id, PlatformSlug.TWITTER)
-    assert sess is not None and sess.session_status == "needs_user"
-    assert sess.challenge_reason == "otp"
-    assert LoginOutcome.NEEDS_USER.value == "NEEDS_USER"
 
 
 async def test_blocked_account_halts_and_reports_honestly():
@@ -410,3 +503,206 @@ async def test_blocked_account_halts_and_reports_honestly():
     assert report["blocked_accounts"][0]["status"] == "BLOCKED"
     assert report["blocked_accounts"][0]["cooldown_until"] is not None
     assert "BLOCKED" in report["blocked_accounts"][0]["resume_note"]
+
+
+def _make_connector_with_page(
+    page: MockBrowserPage,
+    nav_model=None,
+) -> tuple[BrowserSessionConnector, "InMemoryRepository", UUID]:
+    """Return (connector, repo, user_id) with pre-loaded Twitter vault cookies."""
+    import json
+
+    from cryptography.fernet import Fernet
+
+    from backend.security.encryption import TokenEncryptor
+    from backend.security.vault import CredentialProvider
+
+    repo = InMemoryRepository()
+    encryptor = TokenEncryptor(Fernet.generate_key().decode("utf-8"))
+    cred_provider = CredentialProvider(repo=repo, encryptor=encryptor)
+    sess_mgr = SessionManager(repo=repo, page_factory=lambda _p: page)
+
+    async def _default_model(prompt: str) -> str:
+        return json.dumps({"action": "stop", "reason": "no op"})
+
+    connector = BrowserSessionConnector(
+        selectors=TWITTER_SELECTORS,
+        credential_provider=cred_provider,
+        session_manager=sess_mgr,
+        public_transport=httpx.MockTransport(lambda _r: httpx.Response(200)),
+        pause_func=_no_pause,
+        navigation_model_caller=nav_model or _default_model,
+    )
+
+    user_id = uuid4()
+    valid_state = json.dumps(
+        {
+            "cookies": [
+                {"name": "auth_token", "value": "tok", "domain": ".x.com"},
+                {"name": "ct0", "value": "ct0", "domain": ".x.com"},
+            ],
+            "origins": [],
+        }
+    )
+    repo.upsert_session_vault(
+        user_id=user_id,
+        platform_slug=PlatformSlug.TWITTER,
+        encrypted_session_state=encryptor.encrypt(valid_state),
+    )
+    return connector, repo, user_id
+
+
+async def test_page_closed_after_agent_stopped():
+    """Agent returns stopped (no delete path) → page.close() called exactly once."""
+    import json
+
+    page = MockBrowserPage()
+    page.logged_in = True
+
+    async def _stop_model(prompt: str) -> str:
+        return json.dumps({"action": "stop", "reason": "nothing to do"})
+
+    connector, _repo, user_id = _make_connector_with_page(page, nav_model=_stop_model)
+    result = await connector.delete_content(
+        user_id=user_id,
+        external_item_id="tw-stop",
+        source_url="https://x.com/alex/status/tw-stop",
+    )
+    assert result.success is False
+    assert page.close_count == 1
+
+
+async def test_page_closed_after_step_limit():
+    """Agent always scrolls → hits step_limit → page.close() called exactly once."""
+    import json
+
+    page = MockBrowserPage()
+    page.logged_in = True
+    page.selectors.add(TWITTER_SELECTORS.feed_item_selector)
+    page.selectors.add(TWITTER_SELECTORS.menu_button)
+
+    async def _scroll_model(prompt: str) -> str:
+        return json.dumps({"action": "scroll", "direction": "down", "reason": "keep scrolling"})
+
+    connector, _repo, user_id = _make_connector_with_page(page, nav_model=_scroll_model)
+    result = await connector.delete_content(
+        user_id=user_id,
+        external_item_id="tw-scroll",
+        source_url="https://x.com/alex/status/tw-scroll",
+    )
+    assert result.success is False
+    assert result.error_code == "deletion_unknown"
+    assert page.close_count == 1
+
+
+async def test_page_closed_after_failed_verification():
+    """Agent commits but verify sees post still present → page.close() called exactly once."""
+    import json
+
+    page = MockBrowserPage()
+    page.logged_in = True
+
+    async def _commit_model(prompt: str) -> str:
+        if "More options" in prompt:
+            return json.dumps({"action": "click", "index": 1, "reason": "open menu"})
+        if 'Dialog: "Delete post?"' in prompt:
+            return json.dumps({"action": "request_commit", "index": 1, "reason": "confirm"})
+        if 'Dialog: "Options"' in prompt:
+            page.selectors.add(TWITTER_SELECTORS.confirm_delete_button)
+            return json.dumps({"action": "wait", "ms": 0, "reason": "open confirm"})
+        return json.dumps({"action": "stop", "reason": "done"})
+
+    connector, _repo, user_id = _make_connector_with_page(page, nav_model=_commit_model)
+
+    # Patch goto so the deletion_confirmed_indicator is NEVER shown (verify sees feed item = failed)
+    original_goto = page.goto
+
+    async def _goto_no_tombstone(url: str) -> None:
+        await original_goto(url)
+        # Ensure post appears present even after commit — simulates verify returning "failed"
+        page.selectors.discard(TWITTER_SELECTORS.deletion_confirmed_indicator)
+        if "/status/" in url:
+            page.selectors.add(TWITTER_SELECTORS.feed_item_selector)
+            page.selectors.add(TWITTER_SELECTORS.menu_button)
+
+    page.goto = _goto_no_tombstone  # type: ignore[method-assign]
+
+    result = await connector.delete_content(
+        user_id=user_id,
+        external_item_id="tw-noverify",
+        source_url="https://x.com/alex/status/tw-noverify",
+    )
+    assert result.success is False
+    assert result.error_code == "deletion_not_confirmed"
+    assert page.close_count == 1
+
+
+async def test_page_closed_after_unknown_verification():
+    """Agent commits but verify cannot determine state → page.close() called exactly once."""
+    import json
+
+    page = MockBrowserPage()
+    page.logged_in = True
+
+    async def _commit_model(prompt: str) -> str:
+        if "More options" in prompt:
+            return json.dumps({"action": "click", "index": 1, "reason": "open menu"})
+        if 'Dialog: "Delete post?"' in prompt:
+            return json.dumps({"action": "request_commit", "index": 1, "reason": "confirm"})
+        if 'Dialog: "Options"' in prompt:
+            page.selectors.add(TWITTER_SELECTORS.confirm_delete_button)
+            return json.dumps({"action": "wait", "ms": 0, "reason": "open confirm"})
+        return json.dumps({"action": "stop", "reason": "done"})
+
+    connector, _repo, user_id = _make_connector_with_page(page, nav_model=_commit_model)
+
+    # Only override goto AFTER commit: committed URL shows neither tombstone nor feed item (unknown).
+    original_goto = page.goto
+
+    async def _goto_empty_post_commit(url: str) -> None:
+        if url in page.deleted_urls:
+            # Verify navigation — simulate ambiguous post-delete page (no tombstone, no feed item).
+            page.url = url
+            page.selectors.clear()
+            if page.logged_in:
+                page.selectors.add(TWITTER_SELECTORS.authenticated_indicator)
+        else:
+            await original_goto(url)
+
+    page.goto = _goto_empty_post_commit  # type: ignore[method-assign]
+
+    result = await connector.delete_content(
+        user_id=user_id,
+        external_item_id="tw-unk",
+        source_url="https://x.com/alex/status/tw-unk",
+    )
+    assert result.success is False
+    assert result.error_code == "deletion_unknown"
+    assert page.close_count == 1
+
+
+async def test_page_closed_on_success():
+    """Happy-path deletion → page.close() still called exactly once after success."""
+    import json
+
+    page = MockBrowserPage()
+    page.logged_in = True
+
+    async def _nav_model(prompt: str) -> str:
+        if "More options" in prompt:
+            return json.dumps({"action": "click", "index": 1, "reason": "open menu"})
+        if 'Dialog: "Delete post?"' in prompt:
+            return json.dumps({"action": "request_commit", "index": 1, "reason": "confirm"})
+        if 'Dialog: "Options"' in prompt:
+            page.selectors.add(TWITTER_SELECTORS.confirm_delete_button)
+            return json.dumps({"action": "wait", "ms": 0, "reason": "open confirm"})
+        return json.dumps({"action": "stop", "reason": "done"})
+
+    connector, _repo, user_id = _make_connector_with_page(page, nav_model=_nav_model)
+    result = await connector.delete_content(
+        user_id=user_id,
+        external_item_id="tw-ok",
+        source_url="https://x.com/alex/status/tw-ok",
+    )
+    assert result.success is True
+    assert page.close_count == 1

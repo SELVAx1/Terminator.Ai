@@ -36,6 +36,35 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.info("Reconciled %d orphaned execution job(s) on startup.", reclaimed)
     except Exception as exc:  # noqa: BLE001 - startup must not crash when DB is offline/unmigrated
         logger.warning("Skipped orphaned execution job recovery on startup (%s).", type(exc).__name__)
+
+    try:
+        from agents.shared.orchestration.llm_adapter import run_model_check
+
+        check = await run_model_check()
+        if check["key_accepted"]:
+            logger.info(
+                "Model check: provider=%s key=%s http=%s model_found=%s",
+                check["provider"],
+                check["key_shape"],
+                check["http_status"],
+                check["model_in_listing"],
+            )
+            if check["model_in_listing"] is False:
+                alts = check["alternatives"]
+                logger.warning(
+                    "Configured model '%s' absent from listing; alternatives: %s",
+                    check["model"],
+                    ", ".join(alts[:5]) if alts else "none",
+                )
+        else:
+            logger.info(
+                "Model check: provider=%s key rejected (%s)",
+                check["provider"],
+                check["key_rejection_reason"],
+            )
+    except Exception as exc:  # noqa: BLE001 - never fail startup
+        logger.info("Model check skipped on startup (%s).", type(exc).__name__)
+
     yield
 
 

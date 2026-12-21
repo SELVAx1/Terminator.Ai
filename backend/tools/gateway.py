@@ -942,11 +942,37 @@ class ToolGateway:
 
         self._rate_limiter.check_and_consume(str(user_id), platform_slug.value)
 
-        attempt = await connector.delete_content(
-            user_id=user_id,
-            external_item_id=fp.external_item_id or "",
-            source_url=fp.source_url,
-        )
+        if isinstance(connector, BrowserSessionConnector):
+            def _reverify_consent() -> None:
+                fresh_consent = self._repo.get_consent(user_id, consent_id)
+                if fresh_consent is None:
+                    raise ConsentViolationError("Valid consent record is required.")
+                fresh_token = (
+                    self._repo.get_approval_token(user_id, fresh_consent.approval_card_id)
+                    if fresh_consent.approval_card_id is not None
+                    else None
+                )
+                validate_content_removal_authorization(
+                    user_id=user_id,
+                    campaign_id=campaign_id,
+                    footprint=fp,
+                    consent=fresh_consent,
+                    identity_signals=identity_signals,
+                    approval_token=fresh_token,
+                )
+
+            attempt = await connector.delete_content(
+                user_id=user_id,
+                external_item_id=fp.external_item_id or "",
+                source_url=fp.source_url,
+                consent_verifier=_reverify_consent,
+            )
+        else:
+            attempt = await connector.delete_content(
+                user_id=user_id,
+                external_item_id=fp.external_item_id or "",
+                source_url=fp.source_url,
+            )
 
         if attempt.success:
             next_status = LifecycleStatus.SUBMITTED

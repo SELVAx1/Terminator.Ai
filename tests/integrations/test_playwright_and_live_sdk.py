@@ -32,6 +32,8 @@ class _FakeLocator:
         self.first = self
 
     async def count(self) -> int:
+        if self._selector == '[data-terminator-nav-idx="1"]':
+            return 1
         return 1 if self._selector in self._page.present_selectors else 0
 
     async def get_attribute(self, name: str) -> str | None:
@@ -55,6 +57,12 @@ class _FakeLocator:
             self._page.present_selectors.add(TWITTER_SELECTORS.confirm_delete_button)
         elif self._selector == TWITTER_SELECTORS.confirm_delete_button:
             self._page.present_selectors.add(TWITTER_SELECTORS.deletion_confirmed_indicator)
+        elif self._selector == '[data-terminator-nav-idx="1"]':
+            if TWITTER_SELECTORS.confirm_delete_button in self._page.present_selectors:
+                self._page.present_selectors.add(TWITTER_SELECTORS.deletion_confirmed_indicator)
+                self._page.deleted_urls.add(self._page.url)
+            elif TWITTER_SELECTORS.menu_button in self._page.present_selectors:
+                self._page.present_selectors.add(TWITTER_SELECTORS.confirm_delete_button)
 
     async def wait_for(self, state: str = "visible", timeout: int = 8_000) -> None:
         _ = (state, timeout)
@@ -68,6 +76,8 @@ class _FakeRawPlaywrightPage:
         self.present_selectors: set[str] = set()
         self.filled: list[tuple[str, str]] = []
         self.clicked: list[str] = []
+        # Track deleted post URLs so goto() can show the tombstone on re-navigation.
+        self.deleted_urls: set[str] = set()
 
     async def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 25_000):
         _ = (wait_until, timeout)
@@ -78,6 +88,12 @@ class _FakeRawPlaywrightPage:
                 TWITTER_SELECTORS.username_input,
                 TWITTER_SELECTORS.password_input,
                 TWITTER_SELECTORS.submit_button,
+            }
+        elif "/status/" in url and url in self.deleted_urls:
+            # Post was deleted: show tombstone indicator so verify_deletion can confirm removal.
+            self.present_selectors = {
+                TWITTER_SELECTORS.authenticated_indicator,
+                TWITTER_SELECTORS.deletion_confirmed_indicator,
             }
         elif "/status/" in url:
             self.present_selectors = {
@@ -104,6 +120,39 @@ class _FakeRawPlaywrightPage:
     async def evaluate(self, script: str, _limit: int | None = None):
         if "scrollTo" in script:
             return 0
+        if "data-terminator-nav-idx" in script:
+            if TWITTER_SELECTORS.confirm_delete_button in self.present_selectors:
+                return {
+                    "url": self.url,
+                    "title": "Confirm",
+                    "dialog": {"heading": "Delete post?", "buttons": ["Delete"]},
+                    "elements": [
+                        {
+                            "role": "button",
+                            "name": "Delete",
+                            "clickable": True,
+                            "in_dialog": True,
+                            "selector": TWITTER_SELECTORS.confirm_delete_button,
+                        }
+                    ],
+                    "login_wall": False,
+                    "challenge": False,
+                }
+            return {
+                "url": self.url,
+                "title": "Post",
+                "dialog": None,
+                "elements": [
+                    {
+                        "role": "button",
+                        "name": "More options",
+                        "clickable": True,
+                        "in_dialog": False,
+                    }
+                ],
+                "login_wall": False,
+                "challenge": False,
+            }
         if "ready_state" in script:
             return {
                 "final_url": self.url,
@@ -214,11 +263,19 @@ async def test_playwright_browser_page_full_connector_lifecycle():
                 profile_dir=pdir, playwright_starter=_starter
             ),
         )
+        async def _pw_nav_model(prompt: str) -> str:
+            if "More options" in prompt:
+                return json.dumps({"action": "click", "index": 1, "reason": "Open post menu"})
+            if 'Dialog: "Delete post?"' in prompt:
+                return json.dumps({"action": "request_commit", "index": 1, "reason": "Commit delete"})
+            return json.dumps({"action": "stop", "reason": "No delete action"})
+
         connector = BrowserSessionConnector(
             selectors=TWITTER_SELECTORS,
             credential_provider=CredentialProvider(repo=repo, encryptor=encryptor),
             session_manager=mgr,
             pause_func=lambda _s: _noop(),
+            navigation_model_caller=_pw_nav_model,
         )
 
         # Hydrate via PlaywrightBrowserPage + discover feed items
@@ -642,3 +699,71 @@ async def test_playwright_reachability_probe_logs_exception_and_returns_false(ca
         assert "outcome=unreachable" in caplog.text
         assert "error=RuntimeError: net::ERR_INTERNET_DISCONNECTED" in caplog.text
         assert "elapsed_ms=" in caplog.text
+
+
+async def test_lock_file_cleared_after_failed_deletion():
+    """Profile lock file is released on every delete_content failure path.
+
+    Before the try/finally fix, delete_content leaked the lock on failure exits.
+    On Windows that caused a PermissionError when TemporaryDirectory tried to clean up.
+    """
+    raw_page = _FakeRawPlaywrightPage()
+    runtime = _FakePlaywrightRuntime(raw_page)
+
+    async def _starter():
+        return runtime
+
+    repo = InMemoryRepository()
+    user_id = uuid4()
+    encryptor = TokenEncryptor(Fernet.generate_key().decode("utf-8"))
+    valid_state = json.dumps(
+        {
+            "cookies": [
+                {"name": "auth_token", "value": "pw_auth", "domain": ".x.com"},
+                {"name": "ct0", "value": "pw_ct0", "domain": ".x.com"},
+            ],
+            "origins": [],
+        }
+    )
+    repo.upsert_session_vault(
+        user_id=user_id,
+        platform_slug=PlatformSlug.TWITTER,
+        encrypted_session_state=encryptor.encrypt(valid_state),
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        mgr = SessionManager(
+            repo=repo,
+            profile_root=tmp_path,
+            page_factory=lambda pdir: PlaywrightBrowserPage(
+                profile_dir=pdir, playwright_starter=_starter
+            ),
+        )
+
+        # Agent always scrolls → hits step_limit → delete_content returns UNKNOWN
+        async def _scroll_forever(prompt: str) -> str:
+            return json.dumps({"action": "scroll", "direction": "down", "reason": "loop"})
+
+        connector = BrowserSessionConnector(
+            selectors=TWITTER_SELECTORS,
+            credential_provider=CredentialProvider(repo=repo, encryptor=encryptor),
+            session_manager=mgr,
+            pause_func=lambda _s: _noop(),
+            navigation_model_caller=_scroll_forever,
+        )
+
+        result = await connector.delete_content(
+            user_id=user_id,
+            external_item_id="888001",
+            source_url="https://x.com/alex_pw/status/888001",
+        )
+        assert result.success is False
+        assert result.error_code == "deletion_unknown"
+
+        # Lock file must be gone — otherwise TemporaryDirectory cleanup raises PermissionError on Windows.
+        profile_dir = mgr.profile_path(user_id, PlatformSlug.TWITTER)
+        lock_file = profile_dir / ".terminator.lock"
+        assert not lock_file.exists(), f"Lock file still held after failed deletion: {lock_file}"
+        # No active page should remain registered in the session manager.
+        assert mgr.get_active_page(user_id, PlatformSlug.TWITTER) is None

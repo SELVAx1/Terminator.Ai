@@ -15,6 +15,19 @@ from backend.schemas.domain import AgentFramework
 
 logger = logging.getLogger(__name__)
 
+# Populated by run_model_check at startup; used for model-absent warnings in generation failures.
+_cached_model_list: list[str] = []
+
+_PLACEHOLDER_PATTERNS: tuple[str, ...] = (
+    "your-",
+    "REPLACE_WITH",
+    "TODO",
+    "placeholder",
+    "example",
+    "<",
+    ">",
+)
+
 
 def _optional_error(module_path: str, attr: str) -> tuple[type[BaseException], ...]:
     try:
@@ -41,6 +54,17 @@ _SDK_CALL_ERRORS: tuple[type[BaseException], ...] = (
     *_optional_error("openai", "OpenAIError"),
 )
 
+_MODEL_NOT_FOUND_PHRASES: tuple[str, ...] = (
+    "not found",
+    "does not exist",
+    "permission denied",
+    "forbidden",
+    "access denied",
+    "not_found",
+    "model_not_found",
+    "invalid_argument",
+)
+
 
 class LLMAdvisoryError(RuntimeError):
     """Raised when a configured live LLM SDK call fails instead of silently falling back."""
@@ -61,14 +85,136 @@ class LLMAdvisoryResult:
     sdk_name: str = "deterministic"
 
 
+def _validate_google_key(key: str) -> str:
+    """Return '' if key looks real; return a human-readable rejection reason if not."""
+    if not key or not key.strip():
+        return "empty"
+    key = key.strip()
+    if any(c in key for c in (" ", "\t", "\n", "\r", '"', "'")):
+        return "contains whitespace or quote characters"
+    for ph in _PLACEHOLDER_PATTERNS:
+        if ph in key:
+            return f"placeholder text: '{ph}'"
+    # Legacy API key: AIza followed by exactly 35 more characters (39 total).
+    if key.startswith("AIza") and len(key) == 39:
+        return ""
+    # Modern authorization key: AQ. followed by at least 20 characters (23+ total).
+    if key.startswith("AQ.") and len(key) >= 23:
+        return ""
+    return "unrecognised shape (expected AIza+35 chars or AQ.+20+ chars)"
+
+
+def _validate_azure_endpoint(ep: str) -> str:
+    """Return '' if endpoint looks real; return a human-readable rejection reason if not."""
+    if not ep or not ep.strip():
+        return "empty"
+    ep = ep.strip()
+    if any(c in ep for c in (" ", "\t", "\n", "\r", '"', "'")):
+        return "contains whitespace or quote characters"
+    for ph in _PLACEHOLDER_PATTERNS:
+        if ph in ep:
+            return f"placeholder text: '{ph}'"
+    return ""
+
+
 def _is_real_google_key(settings: Settings) -> bool:
-    key = settings.google_api_key.strip()
-    return bool(key) and "your-" not in key and "REPLACE_WITH" not in key
+    return _validate_google_key(settings.google_api_key) == ""
 
 
 def _is_real_azure_endpoint(settings: Settings) -> bool:
-    ep = settings.azure_foundry_project_endpoint.strip()
-    return bool(ep) and "your-foundry-project" not in ep and "REPLACE_WITH" not in ep
+    return _validate_azure_endpoint(settings.azure_foundry_project_endpoint) == ""
+
+
+def _suggest_models(all_models: list[str], count: int = 5) -> list[str]:
+    """Return up to count model names, preferring newest pro then flash variants."""
+    normalized = [m.removeprefix("models/") for m in all_models if m]
+    pro = sorted([m for m in normalized if "pro" in m], reverse=True)
+    flash = sorted([m for m in normalized if "flash" in m and "pro" not in m], reverse=True)
+    other = sorted([m for m in normalized if "pro" not in m and "flash" not in m], reverse=True)
+    return (pro + flash + other)[:count]
+
+
+async def fetch_google_model_list(api_key: str) -> tuple[int, list[str]]:
+    """Call the Google generative AI model listing endpoint and return (status, model_names)."""
+    import httpx
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.get(url)
+    if resp.status_code == 200:
+        data = resp.json()
+        generate_models: list[str] = []
+        for m in data.get("models", []):
+            if "generateContent" in m.get("supportedGenerationMethods", []):
+                name = m.get("name", "")
+                if name:
+                    generate_models.append(name)
+        return resp.status_code, generate_models
+    return resp.status_code, []
+
+
+async def run_model_check(settings: Settings | None = None) -> dict[str, Any]:
+    """Check provider key/endpoint and model availability; return structured result dict.
+
+    Keys: provider, model, key_shape, key_accepted, key_rejection_reason,
+          http_status, model_in_listing, alternatives.
+    """
+    global _cached_model_list
+
+    cfg = settings or get_settings()
+    framework = AgentFramework(cfg.agent_framework)
+    model_name = (
+        cfg.adk_default_model
+        if framework == AgentFramework.GOOGLE_ADK
+        else cfg.azure_foundry_model_deployment
+    )
+
+    result: dict[str, Any] = {
+        "provider": framework.value,
+        "model": model_name,
+        "key_shape": "",
+        "key_accepted": False,
+        "key_rejection_reason": "",
+        "http_status": None,
+        "model_in_listing": None,
+        "alternatives": [],
+    }
+
+    if framework == AgentFramework.GOOGLE_ADK:
+        raw_key = cfg.google_api_key
+        key = raw_key.strip() if raw_key else ""
+        reason = _validate_google_key(key)
+        result["key_accepted"] = reason == ""
+        result["key_rejection_reason"] = reason
+        if not key:
+            result["key_shape"] = "empty"
+        elif key.startswith("AIza"):
+            result["key_shape"] = f"AIza...({len(key)} chars)"
+        elif key.startswith("AQ."):
+            result["key_shape"] = f"AQ....({len(key)} chars)"
+        else:
+            result["key_shape"] = f"unknown({len(key)} chars)"
+
+        if result["key_accepted"]:
+            try:
+                status, models = await fetch_google_model_list(key)
+                result["http_status"] = status
+                normalized = [m.removeprefix("models/") for m in models]
+                result["model_in_listing"] = model_name in normalized
+                result["alternatives"] = _suggest_models(models, 5)
+                _cached_model_list = models
+            except Exception as exc:  # noqa: BLE001
+                result["http_status"] = f"error:{type(exc).__name__}"
+    else:
+        raw_ep = cfg.azure_foundry_project_endpoint
+        ep = raw_ep.strip() if raw_ep else ""
+        reason = _validate_azure_endpoint(ep)
+        result["key_accepted"] = reason == ""
+        result["key_rejection_reason"] = reason
+        result["key_shape"] = "endpoint" if ep else "empty"
+        result["http_status"] = "not_supported"
+
+    return result
 
 
 async def _run_google_adk_turn(
@@ -206,6 +352,15 @@ async def run_live_advisory(
                 timeout=timeout_seconds,
             )
     except _SDK_CALL_ERRORS as exc:
+        exc_lower = str(exc).lower()
+        if any(phrase in exc_lower for phrase in _MODEL_NOT_FOUND_PHRASES):
+            alts = _suggest_models(_cached_model_list, 5)
+            logger.warning(
+                "Live %s model '%s' not found or permission error; alternatives: %s",
+                framework.value,
+                model_name,
+                ", ".join(alts) if alts else "(none cached — run check_model for suggestions)",
+            )
         logger.error(
             "Live %s advisory failed (%s): %s",
             framework.value,

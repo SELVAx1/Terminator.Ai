@@ -13,6 +13,14 @@ from uuid import UUID
 
 import httpx
 
+from agents.shared.orchestration.deletion_agent import (
+    run_deletion,
+    verify_deletion,
+)
+from agents.shared.orchestration.navigation_agent import (
+    DEFAULT_MAX_STEPS,
+    ModelCaller,
+)
 from backend.integrations.base_connector import CapabilitySupport, ConnectorCapabilities
 from backend.integrations.social_media.base import (
     DeletionAttemptResult,
@@ -119,6 +127,8 @@ class BrowserSessionConnector(SocialConnector):
         public_transport: httpx.AsyncBaseTransport | None = None,
         pause_func: Callable[[float], Awaitable[None]] | None = None,
         rate_limiter: Any | None = None,
+        navigation_model_caller: ModelCaller | None = None,
+        navigation_max_steps: int = DEFAULT_MAX_STEPS,
     ) -> None:
         self.selectors = selectors
         self.platform_slug = selectors.platform_slug
@@ -129,6 +139,8 @@ class BrowserSessionConnector(SocialConnector):
         self._public_transport = public_transport
         self._pause = pause_func or asyncio.sleep
         self._rate_limiter = rate_limiter
+        self._nav_model_caller = navigation_model_caller
+        self._nav_max_steps = navigation_max_steps
         self._session_handles: dict[tuple[UUID, str], tuple[Any, str | None]] = {}
         self._logged_missing_handle: set[tuple[UUID, str]] = set()
 
@@ -845,139 +857,199 @@ class BrowserSessionConnector(SocialConnector):
         user_id: UUID,
         external_item_id: str,
         source_url: str,
+        consent_verifier: Callable[[], None] | None = None,
     ) -> DeletionAttemptResult:
-        """Execute 3-step UI deletion: open item -> open menu -> Delete -> Confirm -> wait."""
+        """Navigate to deletion target via agent loop; verify consent and click once on commit."""
         page, auth = await self.ensure_authenticated(user_id)
-        if auth.outcome == LoginOutcome.NEEDS_USER:
-            return DeletionAttemptResult(
-                success=False,
-                requires_user_action=True,
-                challenge_reason=auth.reason,
-                challenge_url=auth.url,
-                login_outcome=LoginOutcome.NEEDS_USER,
-                error_code="needs_user_challenge",
-                status_note=f"Session requires user challenge ({auth.reason}); run halted.",
-            )
-        if auth.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
-            return DeletionAttemptResult(
-                success=False,
-                blocked_by_platform=True,
-                login_outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
-                error_code="blocked_by_platform",
-                status_note=auth.reason or "Blocked by platform; run halted.",
-            )
-        if auth.outcome != LoginOutcome.LOGGED_IN:
-            return DeletionAttemptResult(
-                success=False,
-                login_outcome=auth.outcome,
-                error_code="session_unauthenticated",
-                status_note=auth.reason or "Session authentication failed.",
-            )
-
         try:
-            self._sessions.assert_budget_available(user_id, self.platform_slug)
-        except SessionBlockedError as exc:
-            return DeletionAttemptResult(
-                success=False,
-                blocked_by_platform=True,
-                login_outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
-                error_code="blocked_cooldown_active",
-                status_note=str(exc),
+            if auth.outcome == LoginOutcome.NEEDS_USER:
+                return DeletionAttemptResult(
+                    success=False,
+                    requires_user_action=True,
+                    challenge_reason=auth.reason,
+                    challenge_url=auth.url,
+                    login_outcome=LoginOutcome.NEEDS_USER,
+                    error_code="needs_user_challenge",
+                    status_note=f"Session requires user challenge ({auth.reason}); run halted.",
+                )
+            if auth.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
+                return DeletionAttemptResult(
+                    success=False,
+                    blocked_by_platform=True,
+                    login_outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
+                    error_code="blocked_by_platform",
+                    status_note=auth.reason or "Blocked by platform; run halted.",
+                )
+            if auth.outcome != LoginOutcome.LOGGED_IN:
+                return DeletionAttemptResult(
+                    success=False,
+                    login_outcome=auth.outcome,
+                    error_code="session_unauthenticated",
+                    status_note=auth.reason or "Session authentication failed.",
+                )
+
+            try:
+                self._sessions.assert_budget_available(user_id, self.platform_slug)
+            except SessionBlockedError as exc:
+                return DeletionAttemptResult(
+                    success=False,
+                    blocked_by_platform=True,
+                    login_outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
+                    error_code="blocked_cooldown_active",
+                    status_note=str(exc),
+                )
+            except (SessionBudgetExceededError, PermissionError) as exc:
+                return DeletionAttemptResult(
+                    success=False,
+                    blocked_by_platform=False,
+                    error_code="budget_exceeded",
+                    status_note=str(exc),
+                )
+
+            # Fixed documented client-side rate-limit interval (zero randomization, zero retries)
+            await self._pause(self.selectors.rate_limit_interval_seconds)
+
+            # Step 1: Open item's own page and verify still logged in
+            await page.goto(source_url)
+            mid_state = await self.classify_page_state(page)
+            if mid_state.outcome == LoginOutcome.NEEDS_USER:
+                self._sessions.mark_needs_user(
+                    user_id,
+                    self.platform_slug,
+                    reason=mid_state.reason or "challenge",
+                    url=mid_state.url or source_url,
+                )
+                return DeletionAttemptResult(
+                    success=False,
+                    requires_user_action=True,
+                    challenge_reason=mid_state.reason,
+                    challenge_url=mid_state.url,
+                    login_outcome=LoginOutcome.NEEDS_USER,
+                    error_code="mid_run_challenge",
+                    status_note="Mid-run challenge triggered; batch aborted.",
+                )
+            if mid_state.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
+                self._sessions.mark_blocked(
+                    user_id,
+                    self.platform_slug,
+                    reason=mid_state.reason or "blocked",
+                    block_type="platform_block",
+                )
+                return DeletionAttemptResult(
+                    success=False,
+                    blocked_by_platform=True,
+                    login_outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
+                    error_code="blocked_by_platform",
+                    status_note="Platform block detected mid-run; batch aborted.",
+                )
+
+            # Step 2: Agent-driven deletion loop; commit guard runs inside the agent.
+            # ConsentViolationError propagates immediately out of run_deletion if raised by consent_verifier.
+            del_result = await run_deletion(
+                page,
+                target_id=external_item_id,
+                target_url=source_url,
+                consent_verifier=consent_verifier,
+                model_caller=self._nav_model_caller,
+                max_steps=self._nav_max_steps,
+                confirms_before_deleting=self.selectors.confirms_before_deleting,
             )
-        except (SessionBudgetExceededError, PermissionError) as exc:
-            return DeletionAttemptResult(
-                success=False,
-                blocked_by_platform=False,
-                error_code="budget_exceeded",
-                status_note=str(exc),
+            if del_result.status == "challenge":
+                self._sessions.mark_needs_user(
+                    user_id,
+                    self.platform_slug,
+                    reason="challenge",
+                    url=sanitize_challenge_url(str(getattr(page, "url", source_url))),
+                )
+                return DeletionAttemptResult(
+                    success=False,
+                    requires_user_action=True,
+                    challenge_reason="challenge",
+                    challenge_url=sanitize_challenge_url(str(getattr(page, "url", source_url))),
+                    login_outcome=LoginOutcome.NEEDS_USER,
+                    error_code="mid_run_challenge",
+                    status_note=del_result.reason,
+                )
+            if del_result.status == "login_wall":
+                return DeletionAttemptResult(
+                    success=False,
+                    login_outcome=LoginOutcome.FAILED,
+                    error_code="session_unauthenticated",
+                    status_note=del_result.reason,
+                )
+            if del_result.status in ("step_limit", "time_limit"):
+                # Cap hits are UNKNOWN: never recorded as FAILED or removed.
+                return DeletionAttemptResult(
+                    success=False,
+                    error_code="deletion_unknown",
+                    status_note=(
+                        f"UNKNOWN: deletion agent hit {del_result.status} "
+                        f"({del_result.reason}); recorded once and skipped."
+                    ),
+                )
+            if del_result.status != "committed":
+                return DeletionAttemptResult(
+                    success=False,
+                    error_code=f"deletion_{del_result.status}",
+                    status_note=(
+                        f"Deletion agent stopped before commit ({del_result.status}): "
+                        f"{del_result.reason} (recorded once and skipped)."
+                    ),
+                )
+
+            # Step 3: Read-only recheck — navigate fresh to the post URL and determine removal state.
+            # Retries are safe (idempotent reads); never treats timeout as FAILED.
+            recheck = await verify_deletion(
+                page,
+                source_url,
+                gone_selectors=(self.selectors.deletion_confirmed_indicator,),
+                present_selectors=(
+                    self.selectors.feed_item_selector,
+                    self.selectors.menu_button,  # more-options button is only present on a live post
+                ),
+                unavailable_markers=self.selectors.unavailable_markers,
+                diagnostic_selectors={
+                    "authenticated": self.selectors.authenticated_indicator,
+                    "feed_item": self.selectors.feed_item_selector,
+                    "menu_button": self.selectors.menu_button,
+                    "gone": self.selectors.deletion_confirmed_indicator,
+                },
             )
 
-        # Fixed documented client-side rate-limit interval (zero randomization, zero retries)
-        await self._pause(self.selectors.rate_limit_interval_seconds)
+            if recheck == "failed":
+                return DeletionAttemptResult(
+                    success=False,
+                    error_code="deletion_not_confirmed",
+                    status_note="Deletion committed but post still appears present.",
+                )
+            if recheck == "unknown":
+                return DeletionAttemptResult(
+                    success=False,
+                    error_code="deletion_unknown",
+                    status_note="Deletion committed but post-removal state could not be determined.",
+                )
 
-        # Step 1: Open item's own page and verify still logged in
-        await page.goto(source_url)
-        mid_state = await self.classify_page_state(page)
-        if mid_state.outcome == LoginOutcome.NEEDS_USER:
-            self._sessions.mark_needs_user(
-                user_id,
-                self.platform_slug,
-                reason=mid_state.reason or "challenge",
-                url=mid_state.url or source_url,
-            )
-            return DeletionAttemptResult(
-                success=False,
-                requires_user_action=True,
-                challenge_reason=mid_state.reason,
-                challenge_url=mid_state.url,
-                login_outcome=LoginOutcome.NEEDS_USER,
-                error_code="mid_run_challenge",
-                status_note="Mid-run challenge triggered; batch aborted.",
-            )
-        if mid_state.outcome == LoginOutcome.BLOCKED_BY_PLATFORM:
-            self._sessions.mark_blocked(
-                user_id,
-                self.platform_slug,
-                reason=mid_state.reason or "blocked",
-                block_type="platform_block",
-            )
-            return DeletionAttemptResult(
-                success=False,
-                blocked_by_platform=True,
-                login_outcome=LoginOutcome.BLOCKED_BY_PLATFORM,
-                error_code="blocked_by_platform",
-                status_note="Platform block detected mid-run; batch aborted.",
-            )
+            # recheck == "removed": consume budget and return success.
+            try:
+                self._sessions.check_and_consume_action_budget(user_id, self.platform_slug)
+            except (SessionBudgetExceededError, PermissionError) as exc:
+                return DeletionAttemptResult(
+                    success=True,
+                    external_request_id=external_item_id,
+                    status_note=f"Agent-navigated UI deletion confirmed (budget notice: {exc}).",
+                )
 
-        # Step 2: Open item menu & click Delete (single-shot; failed mutation recorded once and skipped)
-        if not await page.has_selector(self.selectors.menu_button):
-            return DeletionAttemptResult(
-                success=False,
-                error_code="menu_button_missing",
-                status_note="Post menu button not found; recorded once and skipped.",
-            )
-        await page.click(self.selectors.menu_button)
-
-        if not await page.has_selector(self.selectors.delete_menu_item):
-            return DeletionAttemptResult(
-                success=False,
-                error_code="delete_menu_item_missing",
-                status_note="Delete option not found in menu; recorded once and skipped.",
-            )
-        await page.click(self.selectors.delete_menu_item)
-
-        # Step 3: Click Confirm in confirmation dialog and wait for confirmation signal
-        if not await page.has_selector(self.selectors.confirm_delete_button):
-            return DeletionAttemptResult(
-                success=False,
-                error_code="confirm_button_missing",
-                status_note="Confirmation dialog missing; unconfirmed click treated as FAILED.",
-            )
-        await page.click(self.selectors.confirm_delete_button)
-
-        confirmed = await page.wait_for_selector(self.selectors.deletion_confirmed_indicator)
-        if not confirmed:
-            return DeletionAttemptResult(
-                success=False,
-                error_code="confirmation_signal_timeout",
-                status_note="Deletion confirmation signal not observed; treated as FAILED.",
-            )
-
-        # Consume daily/vault action budget only after deletion confirmation succeeds.
-        try:
-            self._sessions.check_and_consume_action_budget(user_id, self.platform_slug)
-        except (SessionBudgetExceededError, PermissionError) as exc:
             return DeletionAttemptResult(
                 success=True,
                 external_request_id=external_item_id,
-                status_note=f"3-step UI deletion confirmed (budget notice: {exc}).",
+                status_note="Agent-navigated UI deletion confirmed (pending dual-view verification).",
             )
-
-        return DeletionAttemptResult(
-            success=True,
-            external_request_id=external_item_id,
-            status_note="3-step UI deletion confirmed (pending dual-view verification).",
-        )
+        finally:
+            if page is not None:
+                if hasattr(page, "close"):
+                    with contextlib.suppress(Exception):
+                        await page.close()
+                self._sessions.close_live_page(user_id, self.platform_slug)
 
     async def check_public_accessibility(self, source_url: str) -> dict[str, Any]:
         """Re-fetch public URL without cookies; primary gone signal is HTTP 404/410, text corroborates."""

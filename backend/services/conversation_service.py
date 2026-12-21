@@ -9,7 +9,11 @@ from typing import Any, Literal
 from uuid import UUID
 
 from agents.shared.contracts.runner import AgentRunner
-from agents.shared.orchestration.llm_adapter import run_live_advisory
+from agents.shared.orchestration.llm_adapter import (
+    LLMAdvisoryError,
+    LLMAdvisoryResult,
+    run_live_advisory,
+)
 from agents.shared.schemas.workflow import AgentStageResult
 from backend.config import Settings, get_settings
 from backend.database.repositories import TerminatorRepository
@@ -341,35 +345,43 @@ class ConversationService:
                 )
 
         system_instruction = (
+            "You are speaking directly to the person using Terminator. "
+            "Answer only in that voice. "
+            "Never mention frameworks, model providers, retry policies, cooldowns, internal component names, "
+            "or how the system is built. Use such facts only to answer accurately, never to describe yourself.\n"
+            "Never say a post is permanently deleted. "
+            "Say it is removed from the account and the platform, "
+            "and that copies other people saved or took are outside our control.\n"
             "You are Terminator, an AI Privacy & Digital Footprint Assistant. "
             "Answer the user's question clearly and concisely (max 4 sentences). "
             "Facts you must stay faithful to: "
             "1) Supported social platforms in priority order: Twitter (X), Instagram, Facebook, Reddit. "
             "2) Passwords are NEVER accepted or stored; live access imports a user-exported browser session "
-            "(Playwright storageState cookies), encrypted at rest with Fernet and hydrated into an isolated 0700 context. "
+            "(cookies), encrypted at rest and loaded into an isolated browser context. "
             "3) Deletions require clicking the explicit Approval Card button (never authorized by chat text alone), "
-            "use zero retries on failed mutations, respect escalating BLOCKED cooldowns, "
             "and verify both public URL and authenticated view before reporting CONFIRMED_REMOVED. "
-            "4) Active framework is "
-            f"{fw_val} ({model_name}); campaign mode is "
-            f"{'Simulation Sandbox' if is_simulation else 'Live Browser'}."
+            f"4) Campaign mode is {'Simulation Sandbox' if is_simulation else 'Live Browser'}."
         )
         prompt = (
             f"User question: {text}\n\n"
             f"Retrieved official policy context:\n" + ("\n".join(rag_snippets) or "None matched.")
         )
 
-        advisory = await run_live_advisory(
-            framework=(
-                AgentFramework.AZURE_FOUNDRY
-                if fw_val == "azure_foundry"
-                else AgentFramework.GOOGLE_ADK
-            ),
-            model_name=model_name,
-            system_instruction=system_instruction,
-            prompt=prompt,
-            settings=self._settings,
-        )
+        try:
+            advisory = await run_live_advisory(
+                framework=(
+                    AgentFramework.AZURE_FOUNDRY
+                    if fw_val == "azure_foundry"
+                    else AgentFramework.GOOGLE_ADK
+                ),
+                model_name=model_name,
+                system_instruction=system_instruction,
+                prompt=prompt,
+                settings=self._settings,
+            )
+        except LLMAdvisoryError:
+            logger.warning("Advisory LLM call failed; using deterministic fallback answer.")
+            advisory = LLMAdvisoryResult(text="")
 
         reply_text = advisory.text
         if not reply_text:
@@ -382,9 +394,9 @@ class ConversationService:
                 )
             elif any(w in lower for w in ("adk", "azure", "foundry", "framework", "compare")):
                 reply_text = (
-                    f"Terminator runs one shared deterministic pipeline (ToolGateway, Vault, and verification guards) "
-                    f"with advisory provider adapters (currently {fw_val} / {model_name}). "
-                    "Open 'Adapter Activity & Logs' in the top bar to inspect simulated adapter summaries."
+                    "Terminator uses a shared deterministic pipeline for all safety-critical steps — "
+                    "ownership checks, consent enforcement, and post-removal verification — "
+                    "with an AI advisory layer for planning and explanations."
                 )
             elif rag_snippets:
                 clean_excerpt = re.sub(

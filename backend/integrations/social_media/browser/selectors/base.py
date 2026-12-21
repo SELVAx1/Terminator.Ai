@@ -70,5 +70,10 @@ class PlatformSelectorConfig:
     )
     # Fixed client-side rate limit between destructive mutations; not a timing heuristic.
     rate_limit_interval_seconds: float = MUTATION_RATE_LIMIT_INTERVAL_SECONDS
+    # True when the platform always shows a confirmation dialog before deleting.
+    # Allows click() to open the options menu (the menu item only opens the dialog; it
+    # does not delete). False keeps the original strict refusal for every destructive-
+    # labelled element so the agent must route everything through commit_deletion.
+    confirms_before_deleting: bool = False
     authenticated_handle_selector: str = ""
     profile_url_template: str = ""

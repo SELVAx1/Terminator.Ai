@@ -129,9 +129,13 @@ class _ConversationalFakePage:
         if self.logged_in:
             self.selectors.add(TWITTER_SELECTORS.authenticated_indicator)
             self.selectors.add(INSTAGRAM_SELECTORS.authenticated_indicator)
-            if url not in self.deleted_urls and "/status/" in url:
-                self.selectors.add(TWITTER_SELECTORS.feed_item_selector)
-                self.selectors.add(TWITTER_SELECTORS.menu_button)
+            if "/status/" in url:
+                if url in self.deleted_urls:
+                    # Fresh navigation to a deleted post URL: platform shows tombstone.
+                    self.selectors.add(TWITTER_SELECTORS.deletion_confirmed_indicator)
+                else:
+                    self.selectors.add(TWITTER_SELECTORS.feed_item_selector)
+                    self.selectors.add(TWITTER_SELECTORS.menu_button)
         else:
             for lo in TWITTER_SELECTORS.logged_out_indicators:
                 self.selectors.add(lo)
@@ -158,9 +162,7 @@ class _ConversationalFakePage:
             self.url = TWITTER_SELECTORS.home_url
             self.selectors.clear()
             self.selectors.add(TWITTER_SELECTORS.authenticated_indicator)
-        elif selector == TWITTER_SELECTORS.menu_button:
-            self.selectors.add(TWITTER_SELECTORS.delete_menu_item)
-        elif selector == TWITTER_SELECTORS.delete_menu_item:
+        elif selector in (TWITTER_SELECTORS.menu_button, TWITTER_SELECTORS.delete_menu_item):
             self.selectors.add(TWITTER_SELECTORS.confirm_delete_button)
         elif selector == TWITTER_SELECTORS.confirm_delete_button:
             self.deleted_urls.add(self.url)
@@ -175,6 +177,40 @@ class _ConversationalFakePage:
 
     async def extract_profile_items(self, **_kwargs) -> list[DiscoveredItem]:
         return self.items
+
+    async def observe_dom(self) -> dict:
+        if TWITTER_SELECTORS.confirm_delete_button in self.selectors:
+            return {
+                "url": self.url,
+                "title": "Confirm delete",
+                "dialog": {"heading": "Delete post?", "buttons": ["Delete"]},
+                "elements": [
+                    {
+                        "role": "button",
+                        "name": "Delete",
+                        "clickable": True,
+                        "in_dialog": True,
+                        "selector": TWITTER_SELECTORS.confirm_delete_button,
+                    }
+                ],
+            }
+        return {
+            "url": self.url,
+            "title": "Post",
+            "dialog": None,
+            "elements": [
+                {
+                    "role": "button",
+                    "name": "More options",
+                    "clickable": True,
+                    "selector": TWITTER_SELECTORS.menu_button,
+                }
+            ],
+        }
+
+    async def click_observed(self, _index: int, element=None) -> None:
+        if element is not None and element.selector:
+            await self.click(element.selector)
 
 
 def _setup_test_app(
@@ -219,6 +255,13 @@ def _setup_test_app(
             return httpx.Response(404, text="Post unavailable")
         return httpx.Response(200, text="Public post visible")
 
+    async def _conv_nav_model(prompt: str) -> str:
+        if "More options" in prompt:
+            return json.dumps({"action": "click", "index": 1, "reason": "Open post menu"})
+        if 'Dialog: "Delete post?"' in prompt:
+            return json.dumps({"action": "request_commit", "index": 1, "reason": "Confirm delete"})
+        return json.dumps({"action": "stop", "reason": "No delete button"})
+
     registry = SocialConnectorRegistry()
     for slug in (
         PlatformSlug.TWITTER,
@@ -233,6 +276,7 @@ def _setup_test_app(
                 session_manager=session_mgr,
                 public_transport=httpx.MockTransport(_transport),
                 pause_func=lambda _s: _noop_async(),
+                navigation_model_caller=_conv_nav_model,
             )
         )
 

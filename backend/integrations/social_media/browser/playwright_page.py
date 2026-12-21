@@ -478,6 +478,186 @@ class PlaywrightBrowserPage:
         except _BROWSER_SAFE_ERRORS:
             return None
 
+    async def observe_dom(self) -> dict[str, Any]:
+        """Extract open dialog, visible interactive elements, and wall markers for navigation_agent."""
+        observe_script = """
+        () => {
+            document.querySelectorAll('[data-terminator-nav-idx]').forEach((n) => {
+                n.removeAttribute('data-terminator-nav-idx');
+            });
+            const isVisible = (el) => {
+                if (!el) return false;
+                const style = window.getComputedStyle(el);
+                if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+                    return false;
+                }
+                const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                if (rect && rect.width === 0 && rect.height === 0) return false;
+                return el.offsetParent !== null || (el.getClientRects && el.getClientRects().length > 0);
+            };
+            const nameOf = (el) => {
+                const aria = (el.getAttribute('aria-label') || '').trim();
+                if (aria) return aria.slice(0, 120);
+                const title = (el.getAttribute('title') || '').trim();
+                if (title) return title.slice(0, 120);
+                const placeholder = (el.getAttribute('placeholder') || '').trim();
+                if (placeholder) return placeholder.slice(0, 120);
+                const img = el.querySelector ? el.querySelector('img[alt], svg[aria-label]') : null;
+                if (img) {
+                    const alt = (img.getAttribute('alt') || img.getAttribute('aria-label') || '').trim();
+                    if (alt) return alt.slice(0, 120);
+                }
+                const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                return txt.slice(0, 120);
+            };
+
+            const dialogSelectors = '[role="alertdialog"], [role="dialog"], dialog[open], [aria-modal="true"]';
+            const dialogs = Array.from(document.querySelectorAll(dialogSelectors)).filter(isVisible);
+            const activeDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+            let dialogInfo = null;
+            if (activeDialog) {
+                const hEl = activeDialog.querySelector('h1, h2, h3, [role="heading"]');
+                const heading = hEl ? String(hEl.innerText || '').trim().slice(0, 120) : '';
+                const dBtns = Array.from(activeDialog.querySelectorAll('button, [role="button"]'))
+                    .filter(isVisible)
+                    .map(nameOf)
+                    .filter(Boolean)
+                    .slice(0, 10);
+                dialogInfo = { heading, buttons: dBtns };
+            }
+
+            const interactiveSel = 'button, a[href], [role="button"], [role="menuitem"], [role="link"], [role="option"], [role="tab"], input, textarea, [tabindex="0"]';
+            const nodes = Array.from(document.querySelectorAll(interactiveSel)).filter(isVisible);
+            const elements = [];
+            for (const el of nodes) {
+                const name = nameOf(el);
+                if (!name) continue;
+                const role = (el.getAttribute('role') || el.tagName.toLowerCase()).toLowerCase();
+                const inDialog = Boolean(activeDialog && activeDialog.contains(el));
+                const style = window.getComputedStyle(el);
+                const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+                const clickable = !disabled && (!style || style.pointerEvents !== 'none');
+                elements.push({
+                    tag: el.tagName.toLowerCase(),
+                    role,
+                    name,
+                    clickable,
+                    in_dialog: inDialog,
+                    _el: el,
+                });
+            }
+            const ordered = activeDialog
+                ? elements.filter((e) => e.in_dialog).concat(elements.filter((e) => !e.in_dialog))
+                : elements;
+            const capped = ordered.slice(0, 120);
+            capped.forEach((entry, i) => {
+                entry._el.setAttribute('data-terminator-nav-idx', String(i + 1));
+            });
+
+            const bodyLower = String((document.body && document.body.innerText) || '').slice(0, 2000).toLowerCase();
+            const hasPw = Boolean(document.querySelector('input[type="password"]'));
+            const challenge = Boolean(
+                document.querySelector(
+                    'iframe[title*="reCAPTCHA" i], iframe[src*="captcha" i], iframe[src*="arkose" i], '
+                    + 'input[name="verificationCode"], input[name="security_code"], '
+                    + '[data-testid="challenge_container"]'
+                )
+            ) || /confirm it'?s you|unusual login attempt|verify your identity|enter security code|confirm you'?re not a robot/.test(bodyLower);
+            const loginWall = hasPw
+                || /log in to continue|please log in to continue|sign in to view|you must log in|log in to instagram/.test(bodyLower);
+
+            return {
+                url: String(window.location.href || ''),
+                title: String(document.title || ''),
+                dialog: dialogInfo,
+                elements: capped.map(({ _el, ...rest }) => rest),
+                login_wall: loginWall,
+                challenge,
+            };
+        }
+        """
+
+        async def _do() -> Any:
+            page = await self._ensure_page_inner()
+            return await page.evaluate(observe_script)
+
+        try:
+            snap = await self._on_pw_loop(_do())
+            return dict(snap) if isinstance(snap, dict) else {"url": self._url, "title": "", "dialog": None, "elements": []}
+        except _BROWSER_SAFE_ERRORS as exc:
+            logger.warning("observe_dom failed: %s", type(exc).__name__)
+            return {"url": self._url, "title": "", "dialog": None, "elements": []}
+
+    async def click_observed(self, index: int, element: Any = None) -> None:
+        """Click the exact observed element stamped with data-terminator-nav-idx (no Enter fallback)."""
+        selector = f'[data-terminator-nav-idx="{index}"]'
+        fallback_sel = getattr(element, "selector", "") if element is not None else ""
+
+        async def _do() -> str:
+            page = await self._ensure_page_inner()
+            loc = page.locator(selector).first
+            if fallback_sel and await loc.count() == 0:
+                loc = await self._resolve_locator(page, fallback_sel)
+            await loc.click(timeout=10_000)
+            await page.wait_for_timeout(600)
+            return str(page.url or self._url)
+
+        try:
+            self._url = await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS as exc:
+            detail = str(exc) or type(exc).__name__
+            raise RuntimeError(f"Observed click failed on index={index}: {detail}") from exc
+
+    async def type_observed(self, index: int, text: str, element: Any = None) -> None:
+        """Type text into the exact observed element stamped with data-terminator-nav-idx."""
+        selector = f'[data-terminator-nav-idx="{index}"]'
+        fallback_sel = getattr(element, "selector", "") if element is not None else ""
+
+        async def _do() -> None:
+            page = await self._ensure_page_inner()
+            loc = page.locator(selector).first
+            if fallback_sel and await loc.count() == 0:
+                loc = await self._resolve_locator(page, fallback_sel)
+            await loc.fill(text, timeout=10_000)
+
+        try:
+            await self._on_pw_loop(_do())
+        except _BROWSER_SAFE_ERRORS as exc:
+            raise RuntimeError(f"Observed type failed on index={index}: {type(exc).__name__}") from None
+
+    async def dismiss_dialog(self) -> None:
+        """Dismiss an active modal/dialog safely via Escape."""
+
+        async def _do() -> None:
+            page = await self._ensure_page_inner()
+            if hasattr(page, "keyboard"):
+                await page.keyboard.press("Escape")
+            await page.wait_for_timeout(300)
+
+        with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+            await self._on_pw_loop(_do())
+
+    async def scroll(self, direction: str = "down") -> None:
+        """Scroll the viewport up or down by one screen height."""
+        sign = -1 if direction == "up" else 1
+        scroll_js = f"() => {{ window.scrollBy(0, {sign} * Math.max(window.innerHeight || 600, 400)); }}"
+
+        async def _do() -> None:
+            page = await self._ensure_page_inner()
+            await page.evaluate(scroll_js)
+            await page.wait_for_timeout(400)
+
+        with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+            await self._on_pw_loop(_do())
+
+    async def wait_for_timeout(self, ms: int) -> None:
+        async def _do() -> None:
+            page = await self._ensure_page_inner()
+            await page.wait_for_timeout(ms)
+
+        with contextlib.suppress(*_BROWSER_SAFE_ERRORS):
+            await self._on_pw_loop(_do())
+
     async def lookup_handle_by_user_id(self, platform: str, user_id_value: str) -> str | None:
         """Resolve the authenticated account username via the platform's own user-info endpoint."""
         clean_id = str(user_id_value or "").strip()

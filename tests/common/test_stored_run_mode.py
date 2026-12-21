@@ -59,9 +59,13 @@ class _LiveIGFakePage:
     async def goto(self, url: str) -> None:
         self.url = url
         self.selectors = {INSTAGRAM_SELECTORS.authenticated_indicator}
-        if "/p/" in url and url not in self.deleted_urls:
-            self.selectors.add(INSTAGRAM_SELECTORS.menu_button)
-            self.selectors.add(INSTAGRAM_SELECTORS.feed_item_selector)
+        if "/p/" in url:
+            if url in self.deleted_urls:
+                # Fresh navigation to a deleted post URL: platform shows tombstone.
+                self.selectors.add(INSTAGRAM_SELECTORS.deletion_confirmed_indicator)
+            else:
+                self.selectors.add(INSTAGRAM_SELECTORS.menu_button)
+                self.selectors.add(INSTAGRAM_SELECTORS.feed_item_selector)
 
     async def has_selector(self, sel: str) -> bool:
         return sel in self.selectors
@@ -69,10 +73,42 @@ class _LiveIGFakePage:
     async def wait_for_selector(self, sel: str) -> bool:
         return sel in self.selectors
 
+    async def observe_dom(self) -> dict:
+        if INSTAGRAM_SELECTORS.confirm_delete_button in self.selectors:
+            return {
+                "url": self.url,
+                "title": "Confirm delete",
+                "dialog": {"heading": "Delete post?", "buttons": ["Delete"]},
+                "elements": [
+                    {
+                        "role": "button",
+                        "name": "Delete",
+                        "clickable": True,
+                        "in_dialog": True,
+                        "selector": INSTAGRAM_SELECTORS.confirm_delete_button,
+                    }
+                ],
+            }
+        return {
+            "url": self.url,
+            "title": "Post",
+            "dialog": None,
+            "elements": [
+                {
+                    "role": "button",
+                    "name": "More options",
+                    "clickable": True,
+                    "selector": INSTAGRAM_SELECTORS.menu_button,
+                }
+            ],
+        }
+
+    async def click_observed(self, _index: int, element=None) -> None:
+        if element is not None and element.selector:
+            await self.click(element.selector)
+
     async def click(self, sel: str) -> None:
-        if sel == INSTAGRAM_SELECTORS.menu_button:
-            self.selectors.add(INSTAGRAM_SELECTORS.delete_menu_item)
-        elif sel == INSTAGRAM_SELECTORS.delete_menu_item:
+        if sel in (INSTAGRAM_SELECTORS.menu_button, INSTAGRAM_SELECTORS.delete_menu_item):
             self.selectors.add(INSTAGRAM_SELECTORS.confirm_delete_button)
         elif sel == INSTAGRAM_SELECTORS.confirm_delete_button:
             self.deleted_urls.add(self.url)
@@ -131,12 +167,20 @@ def _build_gateway(tmp_path: Path, *, connect_vault: bool):
         profile_root=tmp_path,
         page_factory=lambda _p: page,
     )
+    async def _ig_nav_model(prompt: str) -> str:
+        if "More options" in prompt:
+            return json.dumps({"action": "click", "index": 1, "reason": "Open post menu"})
+        if 'Dialog: "Delete post?"' in prompt:
+            return json.dumps({"action": "request_commit", "index": 1, "reason": "Confirm delete"})
+        return json.dumps({"action": "stop", "reason": "No delete button"})
+
     ig_conn = BrowserSessionConnector(
         selectors=INSTAGRAM_SELECTORS,
         credential_provider=CredentialProvider(repo=repo, encryptor=encryptor),
         session_manager=sessions,
         public_transport=httpx.MockTransport(_public_handler),
         pause_func=_no_pause,
+        navigation_model_caller=_ig_nav_model,
     )
     registry = SocialConnectorRegistry()
     registry.register(ig_conn)

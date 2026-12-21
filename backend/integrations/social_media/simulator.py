@@ -1,7 +1,10 @@
 """Explicitly labelled simulator connector for evaluation and development testing."""
 
+import logging
 from typing import Any
 from uuid import UUID
+
+logger = logging.getLogger(__name__)
 
 from backend.integrations.base_connector import CapabilitySupport, ConnectorCapabilities
 from backend.integrations.social_media.base import (
@@ -105,6 +108,7 @@ class SimulatedSocialConnector(SocialConnector):
         external_item_id: str,
         source_url: str,
     ) -> DeletionAttemptResult:
+        logger.info("LEGACY_STEPS item_id=%s", external_item_id)
         if not self._support_delete:
             return DeletionAttemptResult(
                 success=False,
